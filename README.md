@@ -32,6 +32,7 @@ irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scri
 ```
 
 Downloads the latest prebuilt `.exe` and `cloudflared`, generates a random 64-character `SECRET_KEY`, starts both in the background, and prints your ready-to-paste **`https://...trycloudflare.com`** Stremio & Nuvio URL.
+- **Video guide:** [Watch the Windows installation walkthrough (`assets/install-windows.mp4`)](assets/install-windows.mp4)
 - Re-run the same command anytime to update without changing your `SECRET_KEY` (set `$env:DISABLE_TUNNEL='1'` to skip the tunnel).
 - *Note*: Binaries are compiled transparently by GitHub Actions with verifiable [`SHA256SUMS.txt`](https://github.com/Boss17536/moviebox-stremio-addon/releases/latest).
 
@@ -51,7 +52,8 @@ Install [Termux from F-Droid](https://f-droid.org/packages/com.termux/) (not the
 curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-termux.sh | bash
 ```
 
-Acquires a wake lock, installs `cloudflared`, downloads the `aarch64-linux-android` binary, generates `.env`, keeps both the addon and HTTPS tunnel running in `tmux` (or `nohup`), and prints your universal **`https://...trycloudflare.com`** URL.
+Acquires a wake lock, installs `cloudflared`, downloads the `aarch64-linux-android` binary, generates `.env`, sets up **Termux:Boot** auto-start + background watchdog, and prints your universal **`https://...trycloudflare.com`** URL.
+- **Video guide:** [Watch the Phone / Android installation walkthrough (`assets/install-android.mp4`)](assets/install-android.mp4)
 
 ---
 
