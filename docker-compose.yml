@@ -10,9 +10,9 @@ services:
       PORT: "7000"
       SQLITE_PATH: "/app/data/moviebox_addon.db"
     ports:
-      # Loopback-only by default (safe behind Tailscale Funnel, Cloudflare Tunnel, or Caddy).
-      # Override with ADDON_BIND=0.0.0.0:7000 in .env if you want direct LAN access.
-      - "${ADDON_BIND:-127.0.0.1:7000}:7000"
+      # Accessible on your home Wi-Fi / LAN by default (all routes require your 64-char SECRET_KEY).
+      # Override with ADDON_BIND=127.0.0.1:7000 in .env if you want loopback-only access.
+      - "${ADDON_BIND:-0.0.0.0:7000}:7000"
     volumes:
       - ./data:/app/data
     read_only: true

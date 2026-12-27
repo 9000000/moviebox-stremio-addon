@@ -69,9 +69,21 @@ Acquires a wake lock, downloads the `aarch64-linux-android` binary, generates `.
 
 ---
 
-## HTTPS / Remote Access (For Smart TVs, Phones & Stremio Web)
+## Home Network (LAN) & Remote HTTPS Access
 
-Stremio Desktop accepts `http://127.0.0.1:7000/...` on the same machine, but **Android, iOS, Smart TVs, and Stremio Web require HTTPS**. You can get a free, permanent `https://` URL without opening router ports:
+### Home Wi-Fi / LAN (Zero Extra Setup)
+
+By default, all installers, binaries, and `docker-compose.yml` bind to `0.0.0.0:7000`, so **one running device on your home Wi-Fi can serve every other device on the same network** (protected by your 64-character `SECRET_KEY`):
+
+- Each installer automatically prints your **Home Wi-Fi URL**, e.g.:
+  ```text
+  http://192.168.1.50:7000/<YOUR_SECRET_KEY>/manifest.json
+  ```
+- **Windows Firewall note**: If other devices on your Wi-Fi cannot reach port `7000`, run PowerShell as Administrator once:
+  ```powershell
+  New-NetFirewallRule -DisplayName "MovieBox Stremio Addon" -Direction Inbound -Protocol TCP -LocalPort 7000 -Profile Private -Action Allow
+  ```
+- **HTTP vs. HTTPS**: Stremio Desktop and Android TV/mobile clients can often load LAN `http://` URLs directly, while **Stremio Web, iOS, and some Smart TVs strictly require HTTPS**—use Tailscale Funnel or Cloudflare Tunnel below for those devices or for access outside your home.
 
 ### Option A: Tailscale Funnel (Easiest — Permanent HTTPS URL)
 

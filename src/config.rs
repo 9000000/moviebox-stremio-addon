@@ -222,7 +222,7 @@ impl AppConfig {
         let bind_addr = env_non_empty("BIND_ADDR")
             .or_else(|| env_non_empty("HOST"))
             .or(file_cfg.bind_addr)
-            .unwrap_or_else(|| "127.0.0.1".to_string());
+            .unwrap_or_else(|| "0.0.0.0".to_string());
 
         let port = parse_env_u16("PORT")?
             .or(file_cfg.port)
