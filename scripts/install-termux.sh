@@ -13,6 +13,12 @@ if [ "${DISABLE_TUNNEL:-0}" = "1" ]; then
 fi
 ASSET="moviebox-stremio-addon-android-aarch64.tar.gz"
 DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+BOOT_DIR="${HOME}/.termux/boot"
+BOOT_SCRIPT="${BOOT_DIR}/moviebox-stremio-addon.sh"
+START_SCRIPT="${INSTALL_DIR}/start.sh"
+STOP_SCRIPT="${INSTALL_DIR}/stop.sh"
+URL_FILE="${INSTALL_DIR}/current-url.txt"
+TUNNEL_LOG="${INSTALL_DIR}/tunnel.log"
 
 detect_lan_ip() {
   local ip=""
@@ -44,9 +50,9 @@ wait_for_tunnel_url() {
 echo "[*] Acquiring Termux wake lock..."
 termux-wake-lock 2>/dev/null || echo "[!] termux-wake-lock unavailable (continuing)"
 
-echo "[*] Installing minimal dependencies (curl, tar, openssl-tool)..."
+echo "[*] Installing dependencies (curl, tar, openssl-tool, tmux)..."
 pkg update -y >/dev/null 2>&1 || true
-pkg install -y curl tar openssl-tool >/dev/null
+pkg install -y curl tar openssl-tool tmux >/dev/null 2>&1 || pkg install -y curl tar openssl-tool >/dev/null
 
 if [ "${ENABLE_TUNNEL}" = "1" ] && ! command -v cloudflared >/dev/null 2>&1; then
   echo "[*] Installing cloudflared for universal HTTPS access..."
@@ -112,36 +118,119 @@ EOF
   echo "[*] Created ${INSTALL_DIR}/.env with a new 64-char SECRET_KEY"
 fi
 
+# Create reusable background start & stop scripts with auto-restart watchdog
+cat > "${START_SCRIPT}" <<EOF
+#!/data/data/com.termux/files/usr/bin/bash
+INSTALL_DIR="${INSTALL_DIR}"
+TUNNEL_LOG="${TUNNEL_LOG}"
+URL_FILE="${URL_FILE}"
+ENABLE_TUNNEL="${ENABLE_TUNNEL}"
+
+termux-wake-lock 2>/dev/null || true
+cd "\${INSTALL_DIR}" || exit 1
+
+SECRET_KEY="\$(grep -E '^SECRET_KEY=' "\${INSTALL_DIR}/.env" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+
+# Stop duplicates cleanly
+pkill -f "\${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
+pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000" 2>/dev/null || true
 if command -v tmux >/dev/null 2>&1; then
-  tmux new-session -d -s moviebox-addon "cd '${INSTALL_DIR}' && exec ./moviebox-stremio-addon >> addon.log 2>&1"
-  RUNNER="tmux session 'moviebox-addon'"
+  tmux kill-session -t moviebox-addon 2>/dev/null || true
+  tmux kill-session -t moviebox-tunnel 2>/dev/null || true
+  tmux new-session -d -s moviebox-addon "while true; do cd '\${INSTALL_DIR}' && ./moviebox-stremio-addon >> addon.log 2>&1; sleep 3; done"
 else
-  nohup "${INSTALL_DIR}/moviebox-stremio-addon" >> "${INSTALL_DIR}/addon.log" 2>&1 &
-  RUNNER="nohup background process (PID $!)"
+  nohup bash -c "while true; do cd '\${INSTALL_DIR}' && ./moviebox-stremio-addon >> addon.log 2>&1; sleep 3; done" >/dev/null 2>&1 &
 fi
 
-TUNNEL_LOG="${INSTALL_DIR}/tunnel.log"
+rm -f "\${TUNNEL_LOG}"
+if [ "\${ENABLE_TUNNEL}" = "1" ] && command -v cloudflared >/dev/null 2>&1; then
+  if command -v tmux >/dev/null 2>&1; then
+    tmux new-session -d -s moviebox-tunnel "while true; do cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000 > '\${TUNNEL_LOG}' 2>&1; sleep 5; done"
+  else
+    nohup bash -c "while true; do cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000 > '\${TUNNEL_LOG}' 2>&1; sleep 5; done" >/dev/null 2>&1 &
+  fi
+fi
+
+# Save latest URL once tunnel is ready
+(
+  for _ in \$(seq 1 40); do
+    if [ -f "\${TUNNEL_LOG}" ]; then
+      URL="\$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "\${TUNNEL_LOG}" 2>/dev/null | head -n1 || true)"
+      if [ -n "\${URL}" ]; then
+        echo "\${URL}/\${SECRET_KEY}/manifest.json" > "\${URL_FILE}"
+        break
+      fi
+    fi
+    sleep 0.5
+  done
+) >/dev/null 2>&1 &
+EOF
+chmod +x "${START_SCRIPT}"
+
+cat > "${STOP_SCRIPT}" <<EOF
+#!/data/data/com.termux/files/usr/bin/bash
+INSTALL_DIR="${INSTALL_DIR}"
+if command -v tmux >/dev/null 2>&1; then
+  tmux kill-session -t moviebox-addon 2>/dev/null || true
+  tmux kill-session -t moviebox-tunnel 2>/dev/null || true
+fi
+pkill -f "\${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
+pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000" 2>/dev/null || true
+echo "[OK] Stopped MovieBox Stremio Addon and tunnel."
+EOF
+chmod +x "${STOP_SCRIPT}"
+
+# Automatically set up Termux:Boot script so it starts on every phone reboot
+if [ "${NO_BOOT:-0}" != "1" ]; then
+  mkdir -p "${BOOT_DIR}"
+  cat > "${BOOT_SCRIPT}" <<EOF
+#!/data/data/com.termux/files/usr/bin/bash
+termux-wake-lock 2>/dev/null || true
+sleep 5
+exec "${START_SCRIPT}"
+EOF
+  chmod +x "${BOOT_SCRIPT}"
+  echo "[OK] Auto-start script saved for Termux:Boot at ${BOOT_SCRIPT}"
+fi
+
+# Add convenient shell helpers to ~/.bashrc (idempotent)
+BASHRC="${HOME}/.bashrc"
+if ! grep -q '# moviebox-stremio-addon helpers' "${BASHRC}" 2>/dev/null; then
+  cat >> "${BASHRC}" <<EOF
+
+# moviebox-stremio-addon helpers
+alias mbstart='${START_SCRIPT}'
+alias mbstop='${STOP_SCRIPT}'
+alias mburl='cat ${URL_FILE} 2>/dev/null || grep -Eo "https://[a-z0-9-]+\.trycloudflare\.com" ${TUNNEL_LOG} 2>/dev/null | head -n1 | sed "s|\$|/${SECRET_KEY}/manifest.json|"'
+alias mblog='tail -f ${INSTALL_DIR}/addon.log'
+EOF
+fi
+
+echo "[*] Starting moviebox-stremio-addon & HTTPS tunnel in background (with auto-restart)..."
+bash "${START_SCRIPT}"
+
 TUNNEL_URL=""
 if [ "${ENABLE_TUNNEL}" = "1" ] && command -v cloudflared >/dev/null 2>&1; then
-  rm -f "${TUNNEL_LOG}"
-  echo "[*] Starting Cloudflare HTTPS Tunnel (takes ~5 seconds)..."
-  if command -v tmux >/dev/null 2>&1; then
-    tmux new-session -d -s moviebox-tunnel "exec cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000 > '${TUNNEL_LOG}' 2>&1"
-  else
-    nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000 > "${TUNNEL_LOG}" 2>&1 &
-  fi
+  echo "[*] Waiting for Cloudflare HTTPS Tunnel URL (takes ~5 seconds)..."
   TUNNEL_URL="$(wait_for_tunnel_url "${TUNNEL_LOG}" || true)"
+  if [ -n "${TUNNEL_URL}" ]; then
+    echo "${TUNNEL_URL}/${SECRET_KEY}/manifest.json" > "${URL_FILE}"
+  fi
 fi
 
 LAN_IP="$(detect_lan_ip)"
 echo ""
 echo "============================================================"
-echo " Running via ${RUNNER} (listening on ${BIND_ADDR}:7000)"
+if command -v tmux >/dev/null 2>&1; then
+  echo " Running in tmux with auto-restart (listening on ${BIND_ADDR}:7000)"
+else
+  echo " Running in background with auto-restart (listening on ${BIND_ADDR}:7000)"
+fi
 if [ -n "${TUNNEL_URL}" ]; then
   echo ""
   echo " [BEST] Universal HTTPS URL (Stremio & Nuvio on Phone, TV, PC):"
   echo "   ${TUNNEL_URL}/${SECRET_KEY}/manifest.json"
-  echo "   (Free Quick Tunnel URL resets on phone restart; re-run script for a fresh URL)"
+  echo "   (Free Quick Tunnel URL resets on phone restart; run 'mburl' or re-run script)"
   echo ""
 elif [ "${ENABLE_TUNNEL}" = "1" ]; then
   echo " [!] Tunnel URL not ready yet. Check: ${TUNNEL_LOG}"
@@ -151,6 +240,9 @@ if [ -n "${LAN_IP}" ] && [ "${BIND_ADDR}" = "0.0.0.0" ]; then
   echo " Home Wi-Fi LAN (Nuvio/HTTP)    : http://${LAN_IP}:7000/${SECRET_KEY}/manifest.json"
 fi
 echo " Health Check                   : http://127.0.0.1:7000/${SECRET_KEY}/health"
-echo " Logs                           : tail -f ${INSTALL_DIR}/addon.log"
+echo " Quick Commands                 : mbstart | mburl | mbstop | mblog"
+echo " Termux:Boot                    : Ready! Install free 'Termux:Boot' from F-Droid & open it once"
+echo "                                  so this starts automatically when your phone reboots."
+echo " Stay Alive Tip                 : Android Settings -> Apps -> Termux -> Battery -> Unrestricted"
 echo " Privacy                        : Keep your manifest URL private (it contains your SECRET_KEY)."
 echo "============================================================"
