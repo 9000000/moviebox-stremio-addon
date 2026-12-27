@@ -1,55 +1,41 @@
 # MovieBox Stremio Addon
 
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
-[![Docker GHCR](https://img.shields.io/badge/Docker-GHCR%20amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)](https://github.com/Boss17536/moviebox-stremio-addon/pkgs/container/moviebox-stremio-addon)
+[![Latest Release](https://img.shields.io/github/v/release/Boss17536/moviebox-stremio-addon?color=blue)](https://github.com/Boss17536/moviebox-stremio-addon/releases/latest)
 [![Build & Release](https://github.com/Boss17536/moviebox-stremio-addon/actions/workflows/release.yml/badge.svg)](https://github.com/Boss17536/moviebox-stremio-addon/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A lightweight, self-hostable Rust Stremio addon built with `axum` and `tokio`. Run it on an old laptop, Raspberry Pi, Android phone (Termux), or personal VPS for low-latency lookups, your own residential IP, and zero hosting fees.
+An ultra-fast, self-hostable **Rust** addon for **Stremio & Nuvio** built with `axum` and `tokio`. Paste **one command** on Windows, Linux, or Android (Termux) to get a sub-second local server with a built-in **HTTPS tunnel**—your own residential IP, zero accounts, and zero hosting fees.
+
+## Demo (Real-Time Playback Speed)
+
+[![MovieBox Stremio Addon Speed Demo](assets/demo-preview.gif)](assets/demo.mp4)
+
+> Click the preview above to watch the **[full 720p HD demo video with audio (`assets/demo.mp4`)](assets/demo.mp4)** — showing instant lookups & playback across Movies and Anime (*Inception*, *Caddo Lake*, *Black Clover*, *Split*, *Triangle*, *My Hero Academia*, and *Dr. Stone*).
 
 ## Features
 
+- **One-Command Install + Auto HTTPS Tunnel**: Automatically downloads the prebuilt native binary and `cloudflared`, generates a private 64-character `SECRET_KEY`, and prints a ready-to-paste `https://` manifest URL that works on **Stremio** (Web, Desktop, Android, Android TV, LG webOS, iOS) and **Nuvio**.
 - **Sub-Second Lookups & Stale-While-Revalidate (SWR)**: Lock-free in-memory `DashMap` RAM cache backed by SQLite, request coalescing, and automatic next-episode prewarming so binge-watching resolves in milliseconds.
-- **Auto-Healing Domains**: Optional `REMOTE_CONFIG_URL` polls a JSON config at startup and every 12 hours to refresh upstream hosts without restarting your binary.
 - **Netflix-Style Auto-Failover (`bingeGroup`)**: Emits consistent `behaviorHints.bingeGroup` identifiers and multi-mirror CDN candidates so Stremio automatically falls over to the next stream if a host errors out.
-- **Zero-Egress Direct-Link Mode**: Toggle `DIRECT_LINK_MODE=true` for free-tier PaaS hosts to emit header-free direct CDN links with zero video bandwidth proxying, or keep `DIRECT_LINK_MODE=false` locally for the full zero-copy HLS and parallel Range ring-buffer proxy.
+- **Auto-Healing Domains**: Optional `REMOTE_CONFIG_URL` polls a JSON config at startup and every 12 hours to refresh upstream hosts without restarting your binary.
 - **English-First Ranking & Hardened Security**: Prioritizes English/Dual-Audio and Original tracks, verifies your path `SECRET_KEY` in constant time, signs proxy URLs with HMAC-SHA256, and guards scraped URLs against SSRF.
 
 ---
 
-## Quick Start
+## Quick Start (One Command)
 
-### 1. Docker (Recommended — Linux, macOS, Windows, VPS)
-
-```bash
-git clone https://github.com/Boss17536/moviebox-stremio-addon.git
-cd moviebox-stremio-addon
-cp .env.example .env
-
-# Generate a random 64-character SECRET_KEY and save it into .env
-sed -i "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" .env
-
-# Create data dir owned by container non-root user (UID 10001)
-mkdir -p data && sudo chown 10001:10001 data
-
-# Start the addon (add --profile autoupdate to auto-pull new releases every 6h)
-docker compose up -d
-```
-
-Install in Stremio Desktop using:
-```text
-http://127.0.0.1:7000/<YOUR_SECRET_KEY>/manifest.json
-```
-
-### 2. Windows (One-Click PowerShell)
+### 1. Windows (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 | iex
 ```
 
-Downloads the latest prebuilt `.exe`, generates a random 64-character `SECRET_KEY`, writes `.env`, starts the server **and a free Cloudflare HTTPS Tunnel (`cloudflared`)** in the background, and prints your ready-to-paste **`https://...trycloudflare.com`** Stremio & Nuvio URL. Re-run the same command anytime to update without changing your `SECRET_KEY` (set `$env:DISABLE_TUNNEL='1'` to skip the tunnel).
+Downloads the latest prebuilt `.exe` and `cloudflared`, generates a random 64-character `SECRET_KEY`, starts both in the background, and prints your ready-to-paste **`https://...trycloudflare.com`** Stremio & Nuvio URL.
+- Re-run the same command anytime to update without changing your `SECRET_KEY` (set `$env:DISABLE_TUNNEL='1'` to skip the tunnel).
+- *Note*: Binaries are compiled transparently by GitHub Actions with verifiable [`SHA256SUMS.txt`](https://github.com/Boss17536/moviebox-stremio-addon/releases/latest).
 
-### 3. Linux (One-Click Bash + Optional `systemd` User Service)
+### 2. Linux (Bash + Optional `systemd` User Service)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-linux.sh | bash
@@ -57,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/ma
 
 Downloads the static `x86_64-unknown-linux-musl` binary plus `cloudflared`, generates `.env`, optionally sets up `systemd --user` services, and prints your universal **`https://...trycloudflare.com`** Stremio & Nuvio URL (set `DISABLE_TUNNEL=1` to skip the tunnel).
 
-### 4. Android (Termux)
+### 3. Android (Termux)
 
 Install [Termux from F-Droid](https://f-droid.org/packages/com.termux/) (not the outdated Play Store build), then run:
 
@@ -94,17 +80,12 @@ All three one-click installers automatically download and start `cloudflared` to
    https://<machine>.<tailnet>.ts.net/<YOUR_SECRET_KEY>/manifest.json
    ```
 
-### Option B: Cloudflare Tunnel (`cloudflared`)
+### Option B: Permanent Cloudflare Named Tunnel (With Your Own Domain)
 
-- **Quick temporary HTTPS URL (no domain needed)**:
-  ```bash
-  cloudflared tunnel --url http://127.0.0.1:7000
-  ```
-- **Permanent HTTPS URL (with your own domain)**:
-  Create a tunnel in the Cloudflare Zero Trust dashboard pointing `streams.yourdomain.com` to `http://127.0.0.1:7000`, and install:
-  ```text
-  https://streams.yourdomain.com/<YOUR_SECRET_KEY>/manifest.json
-  ```
+Create a tunnel in the Cloudflare Zero Trust dashboard pointing `streams.yourdomain.com` to `http://127.0.0.1:7000`, and install:
+```text
+https://streams.yourdomain.com/<YOUR_SECRET_KEY>/manifest.json
+```
 
 ---
 
