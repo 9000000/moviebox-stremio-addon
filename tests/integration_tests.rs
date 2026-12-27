@@ -506,7 +506,7 @@ async fn test_stremio_manifest_auth_caching_prewarm_and_cors() {
     assert_eq!(r_stream.status(), StatusCode::OK);
     assert_eq!(
         r_stream.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-        Some("public, max-age=120")
+        Some("public, max-age=300, stale-while-revalidate=900")
     );
     let stream_bytes = r_stream.into_body().collect().await.unwrap().to_bytes();
     let stream_json: Value = serde_json::from_slice(&stream_bytes).unwrap();
@@ -2363,6 +2363,169 @@ async fn test_direct_link_mode_skips_header_locked_providers_and_waits_for_open_
     assert_eq!(kari_hits.load(Ordering::SeqCst), 0, "Kari must not waste requests in DIRECT_LINK_MODE");
     assert_eq!(streams.len(), 1, "open Dramachi stream must survive");
     assert_eq!(streams[0].url, "https://cdn.open.example/cdn/movies/open_test.mp4");
+
+    srv.abort();
+    drop(state);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
+async fn test_swr_single_dramachi_title_fetch_and_direct_mode_prewarm() {
+    use moviebox_stremio_addon::cache::CachedStreamBundle;
+    use moviebox_stremio_addon::providers::cinemeta::StremioContentId;
+
+    let title_v2_hits = Arc::new(AtomicUsize::new(0));
+    let getfile_hits = Arc::new(AtomicUsize::new(0));
+    let tv2 = Arc::clone(&title_v2_hits);
+    let gfh = Arc::clone(&getfile_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let app = Router::new()
+        .route(
+            "/meta/series/tt7777777.json",
+            get(|| async {
+                Json(serde_json::json!({
+                    "meta": {
+                        "name": "Speed Test Show",
+                        "year": 2024,
+                        "moviedb_id": 77777
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/",
+            get(move |axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                let tv2 = Arc::clone(&tv2);
+                let gfh = Arc::clone(&gfh);
+                async move {
+                    match params.get("interface").map(|s| s.as_str()).unwrap_or("") {
+                        "search" => Json(serde_json::json!([
+                            { "id": "show77", "title": "Speed Test Show", "year": 2024 }
+                        ])),
+                        "title_v2" => {
+                            tv2.fetch_add(1, Ordering::SeqCst);
+                            Json(serde_json::json!({
+                                "seasons": {
+                                    "Season 1": {
+                                        "versions": [{ "rip": "Season 01", "version_name": "English Dub" }]
+                                    }
+                                }
+                            }))
+                        }
+                        "eplist" => Json(serde_json::json!({
+                            "episode_list": [
+                                { "fid": "f_ep1", "disk": "0", "ep": 1, "quality": "1080p", "f_title": "S01E01" },
+                                { "fid": "f_ep2", "disk": "0", "ep": 2, "quality": "1080p", "f_title": "S01E02" }
+                            ]
+                        })),
+                        "getFile" => {
+                            let n = gfh.fetch_add(1, Ordering::SeqCst);
+                            let fid = params.get("fid").cloned().unwrap_or_default();
+                            Json(serde_json::json!({
+                                "hostInfo": { "host": "cdn.speed.example" },
+                                "fileInfo": [{ "url": format!("shows/{fid}_v{n}.mp4"), "ext": "mp4" }]
+                            }))
+                        }
+                        _ => Json(serde_json::json!({})),
+                    }
+                }
+            }),
+        );
+
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secret = "swr_prewarm_speed_test_secret_12345";
+    let (_router, state, db_path) = build_test_app(secret, |cfg| {
+        cfg.direct_link_mode = true;
+        cfg.cinemeta_base_url = base.clone();
+        cfg.dramachi_url = base.clone();
+        cfg.enable_dramachi = true;
+        cfg.enable_fourkhdhub = false;
+        cfg.enable_kari_upstream = false;
+        cfg.enable_aniwatch = false;
+    });
+
+    // 1. Cold fetch of S01E01 must call title_v2 only ONCE (cached in resolve_match)
+    let ep1 = StremioContentId::parse("series", "tt7777777:1:1").unwrap();
+    let (streams1, hit1, _) = state
+        .hub
+        .resolve_streams_with_top_target(&ep1, "https://example.com")
+        .await
+        .unwrap();
+    assert!(!hit1);
+    assert_eq!(streams1.len(), 1);
+    assert_eq!(
+        title_v2_hits.load(Ordering::SeqCst),
+        1,
+        "Dramachi resolve_match + fetch_streams must not fetch title_v2 twice"
+    );
+
+    // 2. Direct-link mode must prewarm S01E02 into RAM cache automatically
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        state.cache.get_streams("tt7777777:1:2").is_some(),
+        "DIRECT_LINK_MODE must prewarm next episode S01E02 into RAM"
+    );
+
+    // 3. Stale-While-Revalidate: insert an already-expired (within 1h grace) bundle for S01E01
+    let stale_bundle = CachedStreamBundle {
+        cache_key: "tt7777777:1:1".to_string(),
+        streams: vec![ResolvedStream {
+            provider: "Dramachi".to_string(),
+            url: "https://cdn.speed.example/cdn/shows/stale_old.mp4".to_string(),
+            format: "MP4".to_string(),
+            codec: "H.264".to_string(),
+            audio_codec: "AAC".to_string(),
+            audio_language: "English Dub".to_string(),
+            is_hindi: false,
+            is_dual_audio: false,
+            height: 1080,
+            file_size: None,
+            filename: None,
+            referer: None,
+            origin: None,
+            user_agent: None,
+            cookie: None,
+            resource_id: None,
+            is_dash: false,
+            is_hls: false,
+            cdn_rank: 88,
+            known_size: None,
+        }],
+        subtitles: Vec::new(),
+        expires_at: now_unix_secs().saturating_sub(120),
+    };
+    state.cache.put_streams(&stale_bundle);
+
+    let t0 = std::time::Instant::now();
+    let (swr_streams, swr_hit, _) = state
+        .hub
+        .resolve_streams_with_top_target(&ep1, "https://example.com")
+        .await
+        .unwrap();
+    assert!(swr_hit, "SWR should return immediately as a cache hit");
+    assert!(t0.elapsed() < Duration::from_millis(50), "SWR must serve in <50ms");
+    assert_eq!(
+        swr_streams[0].url,
+        "https://cdn.speed.example/cdn/shows/stale_old.mp4"
+    );
+
+    // Background SWR refresh must replace the stale entry with fresh upstream data
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let refreshed = state
+        .cache
+        .get_streams("tt7777777:1:1")
+        .expect("SWR background refresh should repopulate fresh bundle");
+    assert!(
+        refreshed.streams[0].url.contains("f_ep1"),
+        "refreshed URL should come from live upstream"
+    );
 
     srv.abort();
     drop(state);

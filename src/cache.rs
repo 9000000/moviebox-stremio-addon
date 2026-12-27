@@ -114,7 +114,15 @@ pub struct RegisteredTarget {
 }
 
 const STREAM_RAM_BYPASS_TTL_SECS: u64 = 15 * 60;
+pub const STREAM_STALE_GRACE_SECS: u64 = 3600;
 const EPHEMERAL_TARGETS_MAX: usize = 16_384;
+
+#[derive(Debug, Clone)]
+pub enum StreamCacheLookup {
+    Fresh(CachedStreamBundle),
+    Stale(CachedStreamBundle),
+    Miss,
+}
 
 pub struct CacheStore {
     conn: Arc<Mutex<Connection>>,
@@ -339,11 +347,24 @@ impl CacheStore {
     /// Return streams strictly from the lock-free DashMap RAM cache for the first 15 minutes
     /// (bypassing SQLite and LRU mutexes completely), falling back to LRU + SQLite thereafter.
     pub fn get_streams(&self, cache_key: &str) -> Option<CachedStreamBundle> {
+        match self.get_streams_with_stale(cache_key, 0) {
+            StreamCacheLookup::Fresh(bundle) => Some(bundle),
+            _ => None,
+        }
+    }
+
+    /// Stale-While-Revalidate lookup: returns `Fresh` if `expires_at > now`, `Stale` if expired
+    /// within `stale_grace_secs` (so callers can serve immediately in <1ms and refresh in background),
+    /// or `Miss` otherwise.
+    pub fn get_streams_with_stale(&self, cache_key: &str, stale_grace_secs: u64) -> StreamCacheLookup {
         let now = now_unix_secs();
         if let Some(hit) = self.stream_ram.get(cache_key) {
             let (bundle, ram_exp) = hit.value();
             if *ram_exp > now && bundle.expires_at > now {
-                return Some(bundle.clone());
+                return StreamCacheLookup::Fresh(bundle.clone());
+            }
+            if stale_grace_secs > 0 && bundle.expires_at.saturating_add(stale_grace_secs) > now {
+                return StreamCacheLookup::Stale(bundle.clone());
             }
         }
         {
@@ -353,7 +374,10 @@ impl CacheStore {
                     let ram_exp = now.saturating_add(STREAM_RAM_BYPASS_TTL_SECS).min(hit.expires_at);
                     self.stream_ram
                         .insert(cache_key.to_string(), (hit.clone(), ram_exp));
-                    return Some(hit.clone());
+                    return StreamCacheLookup::Fresh(hit.clone());
+                }
+                if stale_grace_secs > 0 && hit.expires_at.saturating_add(stale_grace_secs) > now {
+                    return StreamCacheLookup::Stale(hit.clone());
                 }
             }
         }
@@ -369,20 +393,25 @@ impl CacheStore {
             .flatten();
 
         if let Some((json, expires_at)) = row {
-            if expires_at > now {
+            let is_fresh = expires_at > now;
+            let is_stale = stale_grace_secs > 0 && expires_at.saturating_add(stale_grace_secs) > now;
+            if is_fresh || is_stale {
                 if let Ok(parsed) = serde_json::from_str::<CachedStreamBundle>(&json) {
-                    let ram_exp = now.saturating_add(STREAM_RAM_BYPASS_TTL_SECS).min(expires_at);
-                    self.stream_ram
-                        .insert(cache_key.to_string(), (parsed.clone(), ram_exp));
-                    self.stream_lru
-                        .lock()
-                        .unwrap()
-                        .put(cache_key.to_string(), parsed.clone());
-                    return Some(parsed);
+                    if is_fresh {
+                        let ram_exp = now.saturating_add(STREAM_RAM_BYPASS_TTL_SECS).min(expires_at);
+                        self.stream_ram
+                            .insert(cache_key.to_string(), (parsed.clone(), ram_exp));
+                        self.stream_lru
+                            .lock()
+                            .unwrap()
+                            .put(cache_key.to_string(), parsed.clone());
+                        return StreamCacheLookup::Fresh(parsed);
+                    }
+                    return StreamCacheLookup::Stale(parsed);
                 }
             }
         }
-        None
+        StreamCacheLookup::Miss
     }
 
     pub fn put_streams(&self, bundle: &CachedStreamBundle) {
@@ -391,8 +420,9 @@ impl CacheStore {
             .saturating_add(STREAM_RAM_BYPASS_TTL_SECS)
             .min(bundle.expires_at);
         if self.stream_ram.len() > 2048 {
-            self.stream_ram
-                .retain(|_, (b, exp)| *exp > now && b.expires_at > now);
+            self.stream_ram.retain(|_, (b, _)| {
+                b.expires_at.saturating_add(STREAM_STALE_GRACE_SECS) > now
+            });
         }
         self.stream_ram
             .insert(bundle.cache_key.clone(), (bundle.clone(), ram_exp));
@@ -534,12 +564,16 @@ impl CacheStore {
     pub fn sweep_expired(&self) {
         let now = now_unix_secs() as i64;
         let now_u = now as u64;
+        let stream_cutoff = now_u.saturating_sub(STREAM_STALE_GRACE_SECS) as i64;
         self.targets.retain(|_, v| v.expires_at > now_u);
         self.stream_ram
-            .retain(|_, (b, exp)| *exp > now_u && b.expires_at > now_u);
+            .retain(|_, (b, _)| b.expires_at.saturating_add(STREAM_STALE_GRACE_SECS) > now_u);
         self.kv_lru.retain(|_, v| v.1 > now_u);
         self.spawn_db_write(move |conn| {
-            let _ = conn.execute("DELETE FROM stream_cache WHERE expires_at <= ?1", params![now]);
+            let _ = conn.execute(
+                "DELETE FROM stream_cache WHERE expires_at <= ?1",
+                params![stream_cutoff],
+            );
             let _ = conn.execute("DELETE FROM kv_store WHERE expires_at <= ?1", params![now]);
             let _ = conn.execute(
                 "DELETE FROM registered_targets WHERE expires_at <= ?1",

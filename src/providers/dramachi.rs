@@ -9,7 +9,7 @@ use dashmap::DashMap;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub struct DramachiClient {
     client: reqwest::Client,
@@ -43,6 +43,10 @@ impl DramachiClient {
             .get_provider_mapping(&meta.imdb_id, "dramachi", 7 * 24 * 3600)
         {
             return Ok(cached);
+        }
+        let miss_key = format!("miss:dramachi:{}", meta.imdb_id);
+        if self.cache.get_kv(&miss_key).is_some() {
+            return Err(anyhow!("No Dramachi match (cached) for {}", meta.title));
         }
 
         let query: String = url::form_urlencoded::byte_serialize(meta.title.as_bytes()).collect();
@@ -96,7 +100,10 @@ impl DramachiClient {
             }
         }
 
-        let (_, id, title) = best.ok_or_else(|| anyhow!("No Dramachi match for {}", meta.title))?;
+        let Some((_, id, title)) = best else {
+            self.cache.put_kv(&miss_key, "1", 600);
+            return Err(anyhow!("No Dramachi match for {}", meta.title));
+        };
         let details_url = format!("{}/?interface=title_v2&id={id}", self.base_url);
         let details_text = self
             .client
@@ -106,6 +113,18 @@ impl DramachiClient {
             .error_for_status()?
             .text()
             .await?;
+
+        // Populate title_cache immediately so fetch_streams avoids a duplicate title_v2 round-trip.
+        if let Ok(details_json) = serde_json::from_str::<Value>(&details_text) {
+            if self.title_cache.len() > 128 {
+                let now = now_unix_secs();
+                self.title_cache.retain(|_, (_, exp)| *exp > now);
+            }
+            self.title_cache.insert(
+                id.clone(),
+                (details_json, now_unix_secs().saturating_add(600)),
+            );
+        }
 
         let has_hindi = details_text.contains("Hindi Dub") || details_text.contains("HI DUB");
         let mut dubs = Vec::new();
@@ -284,6 +303,9 @@ impl DramachiClient {
             .error_for_status()?
             .json()
             .await?;
+        if self.title_cache.len() > 128 {
+            self.title_cache.retain(|_, (_, exp)| *exp > now);
+        }
         self.title_cache.insert(
             subject_id.to_string(),
             (details_json.clone(), now_unix_secs().saturating_add(600)),
@@ -312,6 +334,9 @@ impl DramachiClient {
             .or_else(|| val.as_array())
             .cloned()
             .ok_or_else(|| anyhow!("Dramachi eplist empty"))?;
+        if self.eplist_cache.len() > 256 {
+            self.eplist_cache.retain(|_, (_, exp)| *exp > now);
+        }
         self.eplist_cache.insert(key, (arr.clone(), now_unix_secs().saturating_add(600)));
         Ok(arr)
     }
@@ -433,14 +458,16 @@ pub fn extract_season_rips(details_json: &Value, season: Option<u32>) -> Vec<Dra
 }
 
 pub fn extract_leading_season_number(key: &str) -> Option<u32> {
-    let re = Regex::new(r"(?i)(?:season|s)\s*0*(\d+)").ok()?;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)(?:season|s)\s*0*(\d+)").unwrap());
     re.captures(key)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u32>().ok())
 }
 
 pub fn parse_episode_number(f_title: &str) -> Option<usize> {
-    let re = Regex::new(r"(?i)(?:s\d+\s*e|ep(?:isode)?\s*|e)0*(\d+)").ok()?;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)(?:s\d+\s*e|ep(?:isode)?\s*|e)0*(\d+)").unwrap());
     re.captures(f_title)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<usize>().ok())

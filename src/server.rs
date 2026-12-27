@@ -178,7 +178,10 @@ async fn get_streams(
             }
             Ok((
                 StatusCode::OK,
-                [(header::CACHE_CONTROL, "public, max-age=120")],
+                [(
+                    header::CACHE_CONTROL,
+                    "public, max-age=300, stale-while-revalidate=900",
+                )],
                 Json(StreamsResponse { streams }),
             )
                 .into_response())

@@ -17,7 +17,7 @@ pub mod vidora;
 
 use crate::cache::{
     CacheStore, CachedImdbMeta, CachedStreamBundle, RegisteredTarget, ResolvedStream,
-    ResolvedSubtitle,
+    ResolvedSubtitle, StreamCacheLookup, STREAM_STALE_GRACE_SECS,
 };
 use crate::config::AppConfig;
 use crate::metrics::{classify_error, ProviderMetrics};
@@ -86,6 +86,7 @@ pub struct ProviderHub {
     pub catflix: Arc<CatflixClient>,
     pub miruro: Arc<MiruroClient>,
     prewarm_inflight: DashSet<String>,
+    swr_inflight: DashSet<String>,
     bundle_locks: DashMap<String, Arc<Mutex<()>>>,
 }
 
@@ -119,12 +120,15 @@ impl ProviderHub {
             config.dramachi_url.clone(),
             cache.clone(),
         ));
-        let fourkhdhub = Arc::new(FourKhdHubClient::new(
-            api_client.clone(),
-            config.fourkhdhub_hosts.clone(),
-            config.hedge_delay_ms,
-            cache.clone(),
-        ));
+        let fourkhdhub = Arc::new(
+            FourKhdHubClient::new(
+                api_client.clone(),
+                config.fourkhdhub_hosts.clone(),
+                config.hedge_delay_ms,
+                cache.clone(),
+            )
+            .with_direct_link_mode(config.direct_link_mode),
+        );
         let ollyembed = Arc::new(OllyEmbedClient::new(
             api_client.clone(),
             config.ollyembed_url.clone(),
@@ -238,6 +242,7 @@ impl ProviderHub {
             catflix,
             miruro,
             prewarm_inflight: DashSet::new(),
+            swr_inflight: DashSet::new(),
             bundle_locks: DashMap::new(),
         }
     }
@@ -256,7 +261,7 @@ impl ProviderHub {
         content: &StremioContentId,
         base_url: &str,
     ) -> Result<(Vec<StremioStream>, bool, Option<String>)> {
-        let (bundle, cache_hit) = self.resolve_bundle(content).await?;
+        let (bundle, cache_hit) = self.resolve_bundle_swr(content).await?;
         let ranked = filter_preferred_hindi_streams(
             rank_streams_with_cap(
                 bundle.streams,
@@ -301,7 +306,7 @@ impl ProviderHub {
             }
         }
 
-        if !self.config.direct_link_mode {
+        if !out.is_empty() {
             if let Some(next_ep) = content.next_episode() {
                 self.trigger_next_episode_prewarm(next_ep);
             }
@@ -315,7 +320,7 @@ impl ProviderHub {
         content: &StremioContentId,
         base_url: &str,
     ) -> Result<Vec<StremioSubtitle>> {
-        let (bundle, _) = self.resolve_bundle(content).await?;
+        let (bundle, _) = self.resolve_bundle_swr(content).await?;
         let mut out = Vec::with_capacity(bundle.subtitles.len());
         for (idx, sub) in bundle.subtitles.iter().enumerate() {
             if self.config.english_subtitles_only && !is_english_subtitle(&sub.language) {
@@ -341,12 +346,44 @@ impl ProviderHub {
         Ok(sort_subtitles_english_first(out))
     }
 
+    /// Stale-While-Revalidate bundle lookup: serves fresh or within-grace stale bundles in <1ms
+    /// and triggers a single deduplicated background refresh for stale entries.
+    pub async fn resolve_bundle_swr(
+        self: &Arc<Self>,
+        content: &StremioContentId,
+    ) -> Result<(CachedStreamBundle, bool)> {
+        let cache_key = content.cache_key();
+        match self
+            .cache
+            .get_streams_with_stale(&cache_key, STREAM_STALE_GRACE_SECS)
+        {
+            StreamCacheLookup::Fresh(cached) => return Ok((cached, true)),
+            StreamCacheLookup::Stale(stale) => {
+                if self.swr_inflight.insert(cache_key.clone()) {
+                    let hub = Arc::clone(self);
+                    let content_bg = content.clone();
+                    let key_bg = cache_key;
+                    tokio::spawn(async move {
+                        let _ = hub.refresh_bundle_uncached(&content_bg).await;
+                        hub.swr_inflight.remove(&key_bg);
+                    });
+                }
+                return Ok((stale, true));
+            }
+            StreamCacheLookup::Miss => {}
+        }
+        self.resolve_bundle(content).await
+    }
+
     pub async fn resolve_bundle(&self, content: &StremioContentId) -> Result<(CachedStreamBundle, bool)> {
         let cache_key = content.cache_key();
         if let Some(cached) = self.cache.get_streams(&cache_key) {
             return Ok((cached, true));
         }
 
+        if self.bundle_locks.len() > 2048 {
+            self.bundle_locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         let lock = self
             .bundle_locks
             .entry(cache_key.clone())
@@ -358,6 +395,12 @@ impl ProviderHub {
             return Ok((cached, true));
         }
 
+        let bundle = self.refresh_bundle_uncached(content).await?;
+        Ok((bundle, false))
+    }
+
+    async fn refresh_bundle_uncached(&self, content: &StremioContentId) -> Result<CachedStreamBundle> {
+        let cache_key = content.cache_key();
         let meta = resolve_imdb_meta(
             &self.api_client,
             &self.cache,
@@ -376,7 +419,7 @@ impl ProviderHub {
         if !bundle.streams.is_empty() {
             self.cache.put_streams(&bundle);
         }
-        Ok((bundle, false))
+        Ok(bundle)
     }
 
     /// Happy Eyeballs + 800ms Soft-Grace Early Exit + Per-Provider 60s Circuit Breakers:

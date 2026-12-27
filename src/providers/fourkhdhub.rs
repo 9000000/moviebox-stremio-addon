@@ -6,11 +6,14 @@ use crate::security::now_unix_secs;
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
 use dashmap::DashMap;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
 use scraper::{Html, Selector};
 use serde_json::Value;
 use std::net::Ipv4Addr;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use url::Url;
 
 pub const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
@@ -20,7 +23,8 @@ pub struct FourKhdHubClient {
     pool: HostPool,
     hosts: Vec<String>,
     cache: Arc<CacheStore>,
-    page_cache: DashMap<String, (String, u64)>,
+    page_cache: DashMap<String, (Vec<ReleaseCandidate>, u64)>,
+    direct_link_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +52,13 @@ impl FourKhdHubClient {
             hosts,
             cache,
             page_cache: DashMap::new(),
+            direct_link_mode: false,
         }
+    }
+
+    pub fn with_direct_link_mode(mut self, enabled: bool) -> Self {
+        self.direct_link_mode = enabled;
+        self
     }
 
     pub fn host_metrics(&self) -> Vec<HostMetrics> {
@@ -74,6 +84,10 @@ impl FourKhdHubClient {
             .get_provider_mapping(&meta.imdb_id, "4khdhub", 7 * 24 * 3600)
         {
             return Ok(cached);
+        }
+        let miss_key = format!("miss:4khdhub:{}", meta.imdb_id);
+        if self.cache.get_kv(&miss_key).is_some() {
+            return Err(anyhow!("No 4KHDHub match (cached) for {}", meta.title));
         }
 
         let query: String = url::form_urlencoded::byte_serialize(meta.title.as_bytes()).collect();
@@ -104,17 +118,20 @@ impl FourKhdHubClient {
             })
             .await?;
 
+        static CARD_SEL: OnceLock<Selector> = OnceLock::new();
+        static TITLE_SEL: OnceLock<Selector> = OnceLock::new();
+        static META_SEL: OnceLock<Selector> = OnceLock::new();
         let doc = Html::parse_document(&html_text);
-        let card_sel = Selector::parse("a.movie-card").unwrap();
-        let title_sel = Selector::parse(".movie-card-title").unwrap();
-        let meta_sel = Selector::parse(".movie-card-meta").unwrap();
+        let card_sel = CARD_SEL.get_or_init(|| Selector::parse("a.movie-card").unwrap());
+        let title_sel = TITLE_SEL.get_or_init(|| Selector::parse(".movie-card-title").unwrap());
+        let meta_sel = META_SEL.get_or_init(|| Selector::parse(".movie-card-meta").unwrap());
         let want_series = meta.media_type == "series";
 
         let mut best: Option<(i32, String, String)> = None;
-        for card in doc.select(&card_sel) {
+        for card in doc.select(card_sel) {
             let Some(href) = card.value().attr("href") else { continue };
             let title = card
-                .select(&title_sel)
+                .select(title_sel)
                 .next()
                 .map(|el| el.text().collect::<String>().trim().to_string())
                 .unwrap_or_default();
@@ -122,7 +139,7 @@ impl FourKhdHubClient {
                 continue;
             }
             let meta_text = card
-                .select(&meta_sel)
+                .select(meta_sel)
                 .next()
                 .map(|el| el.text().collect::<String>())
                 .unwrap_or_default();
@@ -149,8 +166,10 @@ impl FourKhdHubClient {
             }
         }
 
-        let (_, page_url, title) =
-            best.ok_or_else(|| anyhow!("No 4KHDHub match for {}", meta.title))?;
+        let Some((_, page_url, title)) = best else {
+            self.cache.put_kv(&miss_key, "1", 600);
+            return Err(anyhow!("No 4KHDHub match for {}", meta.title));
+        };
         let mapped = CachedProviderMatch {
             imdb_id: meta.imdb_id.clone(),
             provider: "4khdhub".to_string(),
@@ -172,38 +191,65 @@ impl FourKhdHubClient {
         hindi_only: bool,
     ) -> Result<Vec<ResolvedStream>> {
         let now = now_unix_secs();
-        let html_text = if let Some(entry) = self.page_cache.get(&matched.subject_id) {
+        let all_candidates = if let Some(entry) = self.page_cache.get(&matched.subject_id) {
             if entry.value().1 > now {
                 entry.value().0.clone()
             } else {
                 drop(entry);
-                self.fetch_and_cache_page(&matched.subject_id).await?
+                self.fetch_and_cache_page_candidates(&matched.subject_id).await?
             }
         } else {
-            self.fetch_and_cache_page(&matched.subject_id).await?
+            self.fetch_and_cache_page_candidates(&matched.subject_id).await?
         };
 
-        let mut candidates = extract_release_candidates(&html_text, season, episode);
+        let mut candidates = filter_release_candidates(all_candidates, season, episode);
         if hindi_only && candidates.iter().any(|c| has_hindi_hint(&c.title)) {
             candidates.retain(|c| has_hindi_hint(&c.title));
         }
         candidates.sort_by(|a, b| score_candidate_priority(b).cmp(&score_candidate_priority(a)));
 
         let max_cands = if hindi_only { 3 } else { 5 };
-        let futs = candidates
+        let mut futs: FuturesUnordered<_> = candidates
             .into_iter()
             .take(max_cands)
-            .map(|cand| async move { self.resolve_candidate(cand).await });
-        let results = futures_util::future::join_all(futs).await;
+            .map(|cand| async move { self.resolve_candidate(cand).await })
+            .collect();
+
+        // Bound internal resolution at 4.8s (well under the 7s ProviderHub hard abort) so fast
+        // candidates always return even if one straggler hangs; exit 350ms after 2 streams resolve.
+        let hard_budget = tokio::time::sleep(Duration::from_millis(4800));
+        tokio::pin!(hard_budget);
+        let mut grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
         let mut streams = Vec::new();
-        for res in results.into_iter().flatten() {
-            streams.push(res);
+        while !futs.is_empty() {
+            tokio::select! {
+                biased;
+                res = futs.next() => {
+                    let Some(item) = res else { break };
+                    if let Ok(stream) = item {
+                        streams.push(stream);
+                        if streams.len() >= 2 && grace_sleep.is_none() {
+                            grace_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(350))));
+                        }
+                    }
+                }
+                _ = async {
+                    if let Some(ref mut s) = grace_sleep {
+                        s.as_mut().await;
+                    }
+                }, if grace_sleep.is_some() => {
+                    break;
+                }
+                _ = &mut hard_budget => {
+                    break;
+                }
+            }
         }
         Ok(streams)
     }
 
-    async fn fetch_and_cache_page(&self, page_url: &str) -> Result<String> {
+    async fn fetch_and_cache_page_candidates(&self, page_url: &str) -> Result<Vec<ReleaseCandidate>> {
         let path_and_query = Url::parse(page_url)
             .ok()
             .map(|u| match u.query() {
@@ -242,15 +288,16 @@ impl FourKhdHubClient {
                 }
             })
             .await?;
+        let parsed = extract_all_release_candidates(&html_text);
         if self.page_cache.len() > 64 {
             let now = now_unix_secs();
             self.page_cache.retain(|_, (_, exp)| *exp > now);
         }
         self.page_cache.insert(
             page_url.to_string(),
-            (html_text.clone(), now_unix_secs().saturating_add(600)),
+            (parsed.clone(), now_unix_secs().saturating_add(600)),
         );
-        Ok(html_text)
+        Ok(parsed)
     }
 
     async fn resolve_candidate(&self, cand: ReleaseCandidate) -> Result<ResolvedStream> {
@@ -361,6 +408,7 @@ impl FourKhdHubClient {
 
     /// Concurrently preflight candidate CDN links with a 4 KiB Range probe, skipping any HTML landing pages or JSON quota errors.
     /// Probes WITHOUT Referer first so open CDNs (eligible for Zero-Egress `DIRECT_LINK_MODE`) are accurately marked header-free.
+    /// Returns immediately once a tier-1 CDN verifies (or after 180ms grace for lower-tier hosts) instead of blocking on dead stragglers.
     async fn pick_verified_media_link(
         &self,
         candidates: &[String],
@@ -373,66 +421,101 @@ impl FourKhdHubClient {
             b_media.cmp(&a_media).then_with(|| rank_cdn_host(b).cmp(&rank_cdn_host(a)))
         });
 
-        let futs = ordered.into_iter().take(4).enumerate().map(|(order_idx, url)| async move {
-            if !validate_playback_url(&url) {
-                return None;
-            }
-            for attempt_referer in [None, Some(referer)] {
-                let mut req = self
-                    .client
-                    .get(&url)
-                    .header("User-Agent", DESKTOP_CHROME_UA)
-                    .header("Range", "bytes=0-4095")
-                    .timeout(std::time::Duration::from_secs(4));
-                if let Some(ref_val) = attempt_referer {
-                    req = req.header("Referer", ref_val);
-                }
-                let Ok(resp) = req.send().await else { continue };
-                if !resp.status().is_success() {
-                    continue;
-                }
-                let final_url = sanitize_media_url(resp.url().as_str());
-                if !validate_playback_url(&final_url) {
-                    continue;
-                }
-                let ct = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if ct.contains("text/html") || ct.contains("text/plain") || ct.contains("application/json") {
-                    continue;
-                }
-                let known_size = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|cr| cr.rsplit('/').next())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .filter(|&sz| sz > 0);
-                let Ok(sample) = resp.bytes().await else { continue };
-                let trimmed = sample.iter().copied().find(|b| !b.is_ascii_whitespace());
-                if sample.is_empty() || matches!(trimmed, Some(b'<') | Some(b'{')) {
-                    continue;
-                }
-                let open_no_referer = attempt_referer.is_none();
-                return Some((
-                    rank_cdn_host(&final_url),
-                    std::cmp::Reverse(order_idx),
-                    final_url,
-                    known_size,
-                    open_no_referer,
-                ));
-            }
-            None
-        });
-
-        let mut valid: Vec<_> = futures_util::future::join_all(futs)
-            .await
+        let direct_only = self.direct_link_mode;
+        let mut futs: FuturesUnordered<_> = ordered
             .into_iter()
-            .flatten()
+            .take(4)
+            .enumerate()
+            .map(|(order_idx, url)| async move {
+                if !validate_playback_url(&url) {
+                    return None;
+                }
+                let attempts: &[Option<&str>] = if direct_only {
+                    &[None]
+                } else {
+                    &[None, Some(referer)]
+                };
+                for &attempt_referer in attempts {
+                    let mut req = self
+                        .client
+                        .get(&url)
+                        .header("User-Agent", DESKTOP_CHROME_UA)
+                        .header("Range", "bytes=0-4095")
+                        .timeout(Duration::from_millis(2500));
+                    if let Some(ref_val) = attempt_referer {
+                        req = req.header("Referer", ref_val);
+                    }
+                    let Ok(resp) = req.send().await else { continue };
+                    if !resp.status().is_success() {
+                        continue;
+                    }
+                    let final_url = sanitize_media_url(resp.url().as_str());
+                    if !validate_playback_url(&final_url) {
+                        continue;
+                    }
+                    let ct = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if ct.contains("text/html") || ct.contains("text/plain") || ct.contains("application/json") {
+                        continue;
+                    }
+                    let known_size = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|cr| cr.rsplit('/').next())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .filter(|&sz| sz > 0);
+                    let Ok(sample) = resp.bytes().await else { continue };
+                    let trimmed = sample.iter().copied().find(|b| !b.is_ascii_whitespace());
+                    if sample.is_empty() || matches!(trimmed, Some(b'<') | Some(b'{')) {
+                        continue;
+                    }
+                    let open_no_referer = attempt_referer.is_none();
+                    return Some((
+                        rank_cdn_host(&final_url),
+                        std::cmp::Reverse(order_idx),
+                        final_url,
+                        known_size,
+                        open_no_referer,
+                    ));
+                }
+                None
+            })
             .collect();
+
+        let mut valid = Vec::new();
+        let mut grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+        while !futs.is_empty() {
+            tokio::select! {
+                biased;
+                res = futs.next() => {
+                    let Some(item) = res else { break };
+                    if let Some(hit) = item {
+                        let is_tier1 = hit.0 >= 84 && hit.4;
+                        valid.push(hit);
+                        if is_tier1 {
+                            break;
+                        }
+                        if grace_sleep.is_none() {
+                            grace_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(180))));
+                        }
+                    }
+                }
+                _ = async {
+                    if let Some(ref mut s) = grace_sleep {
+                        s.as_mut().await;
+                    }
+                }, if grace_sleep.is_some() => {
+                    break;
+                }
+            }
+        }
+
         valid.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         valid.into_iter().next().map(|(_, _, u, sz, open)| (u, sz, open))
     }
@@ -472,41 +555,33 @@ fn score_candidate_priority(cand: &ReleaseCandidate) -> i32 {
     s
 }
 
-fn extract_release_candidates(
-    html: &str,
-    season: Option<u32>,
-    episode: Option<u32>,
-) -> Vec<ReleaseCandidate> {
-    let doc = Html::parse_document(html);
-    let container_sel = Selector::parse("#episodes .episode-download-item, .download-item").unwrap();
-    let title_sel = Selector::parse(".episode-file-title, .file-title").unwrap();
-    let link_sel = Selector::parse("a[href]").unwrap();
-    let badge_sel = Selector::parse(".badge-size, .badge").unwrap();
+fn extract_all_release_candidates(html: &str) -> Vec<ReleaseCandidate> {
+    static CONTAINER_SEL: OnceLock<Selector> = OnceLock::new();
+    static TITLE_SEL: OnceLock<Selector> = OnceLock::new();
+    static LINK_SEL: OnceLock<Selector> = OnceLock::new();
+    static BADGE_SEL: OnceLock<Selector> = OnceLock::new();
 
-    let ep_re = match (season, episode) {
-        (Some(s), Some(e)) => Regex::new(&format!(r"(?i)\bs0*{s}\s*e0*{e}\b")).ok(),
-        _ => None,
-    };
+    let doc = Html::parse_document(html);
+    let container_sel =
+        CONTAINER_SEL.get_or_init(|| Selector::parse("#episodes .episode-download-item, .download-item").unwrap());
+    let title_sel = TITLE_SEL.get_or_init(|| Selector::parse(".episode-file-title, .file-title").unwrap());
+    let link_sel = LINK_SEL.get_or_init(|| Selector::parse("a[href]").unwrap());
+    let badge_sel = BADGE_SEL.get_or_init(|| Selector::parse(".badge-size, .badge").unwrap());
 
     let mut out = Vec::new();
-    for item in doc.select(&container_sel) {
+    for item in doc.select(container_sel) {
         let title = item
-            .select(&title_sel)
+            .select(title_sel)
             .next()
             .map(|el| el.text().collect::<String>().trim().to_string())
             .unwrap_or_default();
-        if let Some(ref re) = ep_re {
-            if !re.is_match(&title) {
-                continue;
-            }
-        }
         let size_bytes = item
-            .select(&badge_sel)
+            .select(badge_sel)
             .filter_map(|b| parse_human_size(&b.text().collect::<String>()))
             .next();
 
         let mut mirrors: Vec<(i32, String)> = item
-            .select(&link_sel)
+            .select(link_sel)
             .filter_map(|a| {
                 let href = a.value().attr("href")?;
                 if !href.starts_with("https://") {
@@ -530,7 +605,7 @@ fn extract_release_candidates(
                 title: if title.is_empty() {
                     "4KHDHub Release".to_string()
                 } else {
-                    title.clone()
+                    title
                 },
                 mirror_urls,
                 size_bytes,
@@ -538,6 +613,21 @@ fn extract_release_candidates(
         }
     }
     out
+}
+
+fn filter_release_candidates(
+    all: Vec<ReleaseCandidate>,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Vec<ReleaseCandidate> {
+    let ep_re = match (season, episode) {
+        (Some(s), Some(e)) => Regex::new(&format!(r"(?i)\bs0*{s}\s*e0*{e}\b")).ok(),
+        _ => None,
+    };
+    match ep_re {
+        Some(re) => all.into_iter().filter(|c| re.is_match(&c.title)).collect(),
+        None => all,
+    }
 }
 
 pub fn extract_greenmotors_payload(html: &str) -> Option<String> {
@@ -575,9 +665,10 @@ pub fn extract_greenmotors_payload(html: &str) -> Option<String> {
 }
 
 fn extract_hubdrive_link(html: &str) -> Option<String> {
+    static SEL: OnceLock<Selector> = OnceLock::new();
     let doc = Html::parse_document(html);
-    let sel = Selector::parse("a[href]").unwrap();
-    for a in doc.select(&sel) {
+    let sel = SEL.get_or_init(|| Selector::parse("a[href]").unwrap());
+    for a in doc.select(sel) {
         if let Some(href) = a.value().attr("href") {
             if let Ok(u) = Url::parse(href) {
                 if u.host_str().unwrap_or("").contains("hubcloud.") && u.path().starts_with("/drive/") {
@@ -590,9 +681,12 @@ fn extract_hubdrive_link(html: &str) -> Option<String> {
 }
 
 fn extract_hubcloud_download_link(html: &str) -> Option<String> {
+    static SEL: OnceLock<Selector> = OnceLock::new();
     let doc = Html::parse_document(html);
-    let sel = Selector::parse("a#download, a.btn-primary, a.btn-success, a.btn[href*='/download/'], a[href*='/download/'], a[href*='gamerxyt.com'], a[href*='hubcloud.php']").unwrap();
-    for a in doc.select(&sel) {
+    let sel = SEL.get_or_init(|| {
+        Selector::parse("a#download, a.btn-primary, a.btn-success, a.btn[href*='/download/'], a[href*='/download/'], a[href*='gamerxyt.com'], a[href*='hubcloud.php']").unwrap()
+    });
+    for a in doc.select(sel) {
         if let Some(href) = a.value().attr("href") {
             if href.starts_with("https://") {
                 return Some(href.to_string());
@@ -603,8 +697,9 @@ fn extract_hubcloud_download_link(html: &str) -> Option<String> {
 }
 
 fn extract_hubcloud_cdn_links(html: &str) -> Vec<String> {
+    static SEL: OnceLock<Selector> = OnceLock::new();
     let doc = Html::parse_document(html);
-    let sel = Selector::parse("a[href]").unwrap();
+    let sel = SEL.get_or_init(|| Selector::parse("a[href]").unwrap());
     let mut links: Vec<String> = Vec::new();
 
     for prefix in ["https://pixeldrain.dev/u/", "https://pixeldrain.com/u/", "https://pixeldrain.dev/l/", "https://pixeldrain.com/l/"] {
@@ -623,7 +718,7 @@ fn extract_hubcloud_cdn_links(html: &str) -> Vec<String> {
         }
     }
 
-    for a in doc.select(&sel) {
+    for a in doc.select(sel) {
         let Some(href) = a.value().attr("href") else { continue };
         let resolved = normalize_mirror_url(href).unwrap_or_else(|| href.to_string());
         if validate_playback_url(&resolved) && is_cdn_download_url(&resolved) && !links.contains(&resolved) {
@@ -798,8 +893,10 @@ pub struct ParsedReleaseMeta {
 }
 
 pub fn parse_release_metadata(title: &str, url: &str, size_bytes: Option<u64>) -> ParsedReleaseMeta {
+    static RE_4K: OnceLock<Regex> = OnceLock::new();
+    let re_4k = RE_4K.get_or_init(|| Regex::new(r"\b4k\b").unwrap());
     let lower = title.to_ascii_lowercase();
-    let height = if lower.contains("2160p") || lower.contains("uhd") || Regex::new(r"\b4k\b").unwrap().is_match(&lower) {
+    let height = if lower.contains("2160p") || lower.contains("uhd") || re_4k.is_match(&lower) {
         2160
     } else if lower.contains("1080p") {
         1080
@@ -862,8 +959,9 @@ pub fn parse_release_metadata(title: &str, url: &str, size_bytes: Option<u64>) -
 }
 
 pub fn parse_human_size(text: &str) -> Option<u64> {
+    static RE: OnceLock<Regex> = OnceLock::new();
     let cleaned = text.trim().to_ascii_uppercase();
-    let re = Regex::new(r"([0-9]+(?:\.[0-9]+)?)\s*(GB|GIB|MB|MIB|KB)").ok()?;
+    let re = RE.get_or_init(|| Regex::new(r"([0-9]+(?:\.[0-9]+)?)\s*(GB|GIB|MB|MIB|KB)").unwrap());
     let caps = re.captures(&cleaned)?;
     let num: f64 = caps.get(1)?.as_str().parse().ok()?;
     let unit = caps.get(2)?.as_str();
