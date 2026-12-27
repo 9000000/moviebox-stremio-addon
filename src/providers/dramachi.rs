@@ -1,7 +1,8 @@
 use crate::cache::{
     CacheStore, CachedImdbMeta, CachedProviderMatch, ProviderDub, ResolvedStream,
 };
-use crate::providers::moviebox::title_similarity_score;
+use crate::providers::cinemeta::first_4_digit_year;
+use crate::providers::moviebox::{normalize_title, title_similarity_score};
 use crate::security::now_unix_secs;
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
@@ -79,8 +80,18 @@ impl DramachiClient {
             if id.is_empty() || title.is_empty() {
                 continue;
             }
-            let score = title_similarity_score(&meta.title, &title);
-            if score >= 50 && best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+            let cand_year = item
+                .get("year")
+                .or_else(|| item.get("release_year"))
+                .or_else(|| item.get("release_date"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .or_else(|| v.as_str().and_then(first_4_digit_year))
+                })
+                .or_else(|| first_4_digit_year(&title));
+            let score = dramachi_match_score(&meta.title, meta.year, &title, cand_year);
+            if score >= 65 && best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
                 best = Some((score, id, title));
             }
         }
@@ -304,6 +315,56 @@ impl DramachiClient {
         self.eplist_cache.insert(key, (arr.clone(), now_unix_secs().saturating_add(600)));
         Ok(arr)
     }
+}
+
+pub fn dramachi_match_score(
+    query_title: &str,
+    query_year: Option<u16>,
+    cand_title: &str,
+    cand_year: Option<u16>,
+) -> i32 {
+    let q_norm = normalize_title(query_title);
+    let c_norm = normalize_title(cand_title);
+    if q_norm.is_empty() || c_norm.is_empty() {
+        return 0;
+    }
+
+    // Strip a trailing 4-digit year suffix on candidates like "From (2022)" when comparing titles.
+    let c_stripped = match first_4_digit_year(cand_title) {
+        Some(y) => {
+            let ys = y.to_string();
+            c_norm.strip_suffix(&format!(" {ys}")).unwrap_or(&c_norm).to_string()
+        }
+        None => c_norm.clone(),
+    };
+
+    let q_words: Vec<&str> = q_norm.split_whitespace().collect();
+    let c_words: Vec<&str> = c_stripped.split_whitespace().collect();
+    let mut score = if q_norm == c_stripped {
+        100
+    } else if q_words.len() <= 1 {
+        // Short 1-word titles like "From" or "Dark" must match exactly; never accept "From Dusk Till Dawn".
+        return 0;
+    } else if c_stripped.contains(&q_norm) || q_norm.contains(&c_stripped) {
+        let extra = c_words.len().abs_diff(q_words.len());
+        if extra >= 2 && q_words.len() * 2 < c_words.len() {
+            return 0;
+        }
+        title_similarity_score(query_title, &c_stripped)
+    } else {
+        title_similarity_score(query_title, &c_stripped)
+    };
+
+    if let (Some(qy), Some(cy)) = (query_year, cand_year) {
+        if qy == cy {
+            score += 20;
+        } else if qy.abs_diff(cy) <= 1 {
+            score += 5;
+        } else {
+            score -= 40;
+        }
+    }
+    score
 }
 
 pub fn extract_season_rips(details_json: &Value, season: Option<u32>) -> Vec<DramachiRipVersion> {

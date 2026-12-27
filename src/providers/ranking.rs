@@ -350,13 +350,19 @@ fn format_stremio_stream_inner(
         .map(|s| format!(" • 📦 {s}"))
         .unwrap_or_default();
 
+    let fmt_upper = stream.format.to_ascii_uppercase();
     let vcodec_upper = stream.codec.to_ascii_uppercase();
     let acodec_upper = stream.audio_codec.to_ascii_uppercase();
-    let webos_ok = if !vcodec_upper.contains("AV1")
+    let is_web_ready = (stream.is_hls || matches!(fmt_upper.as_str(), "MP4" | "HLS" | "M3U8"))
+        && (vcodec_upper.contains("H.264") || vcodec_upper.contains("AVC") || vcodec_upper.contains("X264"))
+        && acodec_upper.contains("AAC");
+    let webos_ok = if is_web_ready {
+        " • HW✓"
+    } else if !vcodec_upper.contains("AV1")
         && !acodec_upper.contains("DTS")
         && !acodec_upper.contains("TRUEHD")
     {
-        " • HW✓"
+        " • Ext/HW"
     } else {
         ""
     };
@@ -391,7 +397,7 @@ fn format_stremio_stream_inner(
             binge_group: Some(binge_group),
             filename: stream.filename.clone(),
             video_size: stream.file_size,
-            not_web_ready: None,
+            not_web_ready: if is_web_ready { None } else { Some(true) },
         }),
     }
 }

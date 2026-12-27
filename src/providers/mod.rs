@@ -392,8 +392,8 @@ impl ProviderHub {
         let t_all = Instant::now();
         let mut set: JoinSet<TaskResult> = JoinSet::new();
 
-        // MovieBox (primary signed mobile BFF)
-        if !self.metrics.is_provider_cooling("mb") {
+        // MovieBox (primary signed mobile BFF — always requires Referer/Cookie headers, so skipped in DIRECT_LINK_MODE)
+        if !self.config.direct_link_mode && !self.metrics.is_provider_cooling("mb") {
             let mb = Arc::clone(&self.moviebox);
             let meta = meta.clone();
             let season = content.season;
@@ -409,8 +409,11 @@ impl ProviderHub {
             });
         }
 
-        // KariUpstream (MovySX + VidGold)
-        if self.config.enable_kari_upstream && !self.metrics.is_provider_cooling("kari") {
+        // KariUpstream (MovySX + VidGold — always requires Origin/Referer headers, so skipped in DIRECT_LINK_MODE)
+        if !self.config.direct_link_mode
+            && self.config.enable_kari_upstream
+            && !self.metrics.is_provider_cooling("kari")
+        {
             let kari = Arc::clone(&self.kari_upstream);
             let meta = meta.clone();
             let season = content.season;
@@ -647,11 +650,18 @@ impl ProviderHub {
                     let mut qualified_hit = false;
                     let mut fast_english_hit = false;
                     for s in tr.streams {
-                        if is_fast_english_1080p_hit(&s) {
-                            fast_english_hit = true;
-                            qualified_hit = true;
-                        } else if is_soft_grace_hit(&s) {
-                            qualified_hit = true;
+                        // In DIRECT_LINK_MODE, only streams that survive the direct-link safety
+                        // filter may arm soft-grace / early-exit; otherwise header-locked streams
+                        // abort open providers (4KHDHub / Dramachi) and then get discarded.
+                        let eligible_for_exit = !self.config.direct_link_mode
+                            || is_direct_link_safe(&s, self.config.allow_insecure_test_upstream);
+                        if eligible_for_exit {
+                            if is_fast_english_1080p_hit(&s) {
+                                fast_english_hit = true;
+                                qualified_hit = true;
+                            } else if is_soft_grace_hit(&s) {
+                                qualified_hit = true;
+                            }
                         }
                         if seen_urls.insert(s.url.clone()) {
                             streams.push(s);

@@ -313,6 +313,7 @@ impl FourKhdHubClient {
         if let Some(norm) = normalize_mirror_url(&current) {
             current = norm;
         }
+        current = sanitize_media_url(&current);
         if is_intermediate_mirror_url(&current) || !validate_playback_url(&current) {
             return Err(anyhow!("4KHDHub resolved URL remained intermediate or failed SSRF guard"));
         }
@@ -382,7 +383,7 @@ impl FourKhdHubClient {
                     .get(&url)
                     .header("User-Agent", DESKTOP_CHROME_UA)
                     .header("Range", "bytes=0-4095")
-                    .timeout(std::time::Duration::from_secs(8));
+                    .timeout(std::time::Duration::from_secs(4));
                 if let Some(ref_val) = attempt_referer {
                     req = req.header("Referer", ref_val);
                 }
@@ -390,7 +391,7 @@ impl FourKhdHubClient {
                 if !resp.status().is_success() {
                     continue;
                 }
-                let final_url = resp.url().to_string();
+                let final_url = sanitize_media_url(resp.url().as_str());
                 if !validate_playback_url(&final_url) {
                     continue;
                 }
@@ -748,6 +749,21 @@ pub fn validate_playback_url(raw_url: &str) -> bool {
     true
 }
 
+/// Percent-encode literal brackets and spaces in media URLs without double-encoding existing `%XX` escapes.
+/// Unencoded `[` and `]` break RFC 3986 parsers in ExoPlayer, webOS, AVPlayer, and curl.
+pub fn sanitize_media_url(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            ' ' => out.push_str("%20"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn rank_cdn_host(url: &str) -> i32 {
     let lower = url.to_ascii_lowercase();
     if lower.contains("pixel.hubcloud.") {
@@ -758,12 +774,13 @@ pub fn rank_cdn_host(url: &str) -> i32 {
         90
     } else if lower.contains("gpdl.hubcloud.") {
         86
-    } else if lower.contains("workers.dev") {
-        85
+    } else if lower.contains("pixeldrain.") {
+        84
     } else if lower.contains("storage.googleapis.com") {
         80
-    } else if lower.contains("pixeldrain.") {
-        75
+    } else if lower.contains("workers.dev") {
+        // Cloudflare Workers Google Drive proxies hit downloadQuotaExceeded rapidly on popular titles.
+        70
     } else {
         40
     }

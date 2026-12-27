@@ -2206,3 +2206,165 @@ async fn test_vidora_fail_closed_on_429_worker_quota() {
     srv.abort();
     let _ = std::fs::remove_file(db_path);
 }
+
+#[test]
+fn test_sanitize_media_url_workers_rank_dramachi_match_and_not_web_ready() {
+    use moviebox_stremio_addon::providers::dramachi::dramachi_match_score;
+    use moviebox_stremio_addon::providers::fourkhdhub::sanitize_media_url;
+    use moviebox_stremio_addon::providers::ranking::format_stremio_stream;
+
+    // 1. Bracket/space sanitization without double-encoding existing %20
+    let raw = "https://movies.cdnfileshub.workers.dev/FROM%20S01E01 [Org DDP 5.1].mkv";
+    let clean = sanitize_media_url(raw);
+    assert_eq!(
+        clean,
+        "https://movies.cdnfileshub.workers.dev/FROM%20S01E01%20%5BOrg%20DDP%205.1%5D.mkv"
+    );
+    assert!(!clean.contains('[') && !clean.contains(']') && !clean.contains(' '));
+    assert_eq!(sanitize_media_url(&clean), clean, "must be idempotent");
+
+    // 2. pixeldrain ranks above quota-prone workers.dev Google Drive proxies
+    assert!(
+        rank_cdn_host("https://pixel.hubcloud.dad/x")
+            > rank_cdn_host("https://pixeldrain.dev/api/file/x")
+    );
+    assert!(
+        rank_cdn_host("https://pixeldrain.dev/api/file/x")
+            > rank_cdn_host("https://movies.cdnfileshub.workers.dev/x")
+    );
+
+    // 3. Dramachi short-title prefix guard stops "From" -> "From Dusk Till Dawn"
+    assert_eq!(dramachi_match_score("From", Some(2022), "From Dusk Till Dawn", None), 0);
+    assert_eq!(dramachi_match_score("From", Some(2022), "From Dusk Till Dawn", Some(2014)), 0);
+    assert_eq!(dramachi_match_score("Dark", Some(2017), "Dark Shadows", Some(2012)), 0);
+    assert!(dramachi_match_score("From", Some(2022), "From", Some(2022)) >= 100);
+    assert!(dramachi_match_score("From", Some(2022), "From (2022)", None) >= 100);
+    assert!(dramachi_match_score("Attack on Titan", Some(2013), "Attack on Titan", Some(2013)) >= 100);
+    assert!(dramachi_match_score("From", Some(2022), "From", Some(1999)) < 65);
+
+    // 4. Stremio notWebReady behaviorHint flags MKV/EAC3/HEVC accurately
+    let mk = |fmt: &str, vcodec: &str, acodec: &str| ResolvedStream {
+        provider: "4KHDHub".to_string(),
+        url: "https://pixeldrain.dev/api/file/abc?download".to_string(),
+        format: fmt.to_string(),
+        codec: vcodec.to_string(),
+        audio_codec: acodec.to_string(),
+        audio_language: "English".to_string(),
+        is_hindi: false,
+        is_dual_audio: false,
+        height: 1080,
+        file_size: None,
+        filename: None,
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        resource_id: None,
+        is_dash: false,
+        is_hls: false,
+        cdn_rank: 84,
+        known_size: None,
+    };
+
+    let mp4_aac = format_stremio_stream(&mk("MP4", "H.264", "AAC"), "https://x/a.mp4".into(), true);
+    assert_eq!(mp4_aac.behavior_hints.as_ref().unwrap().not_web_ready, None);
+    assert!(mp4_aac.description.contains("HW✓"));
+
+    let mkv_eac3 = format_stremio_stream(&mk("MKV", "H.264", "EAC3"), "https://x/b.mkv".into(), true);
+    assert_eq!(mkv_eac3.behavior_hints.as_ref().unwrap().not_web_ready, Some(true));
+    assert!(mkv_eac3.description.contains("Ext/HW"));
+
+    let mkv_hevc = format_stremio_stream(&mk("MKV", "HEVC", "EAC3"), "https://x/c.mkv".into(), true);
+    assert_eq!(mkv_hevc.behavior_hints.as_ref().unwrap().not_web_ready, Some(true));
+    assert!(mkv_hevc.description.contains("Ext/HW"));
+}
+
+#[tokio::test]
+async fn test_direct_link_mode_skips_header_locked_providers_and_waits_for_open_stream() {
+    use moviebox_stremio_addon::providers::cinemeta::StremioContentId;
+
+    let kari_hits = Arc::new(AtomicUsize::new(0));
+    let kh = Arc::clone(&kari_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let app = Router::new()
+        .route(
+            "/meta/movie/tt8888888.json",
+            get(|| async {
+                Json(serde_json::json!({
+                    "meta": { "name": "Open Test Movie", "releaseInfo": "2024" }
+                }))
+            }),
+        )
+        .route(
+            "/seed",
+            get(move || {
+                let kh = Arc::clone(&kh);
+                async move {
+                    kh.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "seed": "abc", "ttlMs": 30000 }))
+                }
+            }),
+        )
+        .route(
+            "/",
+            get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                match q.get("interface").map(|s| s.as_str()).unwrap_or("") {
+                    "search" => Json(serde_json::json!([{
+                        "id": "dr1",
+                        "title": "Open Test Movie",
+                        "year": 2024
+                    }])),
+                    "title_v2" => {
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        Json(serde_json::json!({
+                            "seasons": {
+                                "HD": {
+                                    "versions": [{ "version_name": "Original", "rip": "HD", "audio_languages": [] }]
+                                }
+                            }
+                        }))
+                    }
+                    "eplist" => Json(serde_json::json!({
+                        "episode_list": [{ "fid": "f1", "disk": "0", "quality": "1080p", "f_title": "Open Test Movie" }]
+                    })),
+                    "getFile" => Json(serde_json::json!({
+                        "hostInfo": { "host": "cdn.open.example" },
+                        "fileInfo": [{ "url": "movies/open_test.mp4", "ext": "mp4" }]
+                    })),
+                    _ => Json(serde_json::json!({})),
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secret = "direct_mode_skip_locked_secret_12345";
+    let (_router, state, db_path) = build_test_app(secret, |cfg| {
+        cfg.direct_link_mode = true;
+        cfg.soft_grace_ms = 50;
+        cfg.cinemeta_base_url = base.clone();
+        cfg.enable_kari_upstream = true;
+        cfg.movysx_api_base = base.clone();
+        cfg.dramachi_url = base.clone();
+        cfg.enable_dramachi = true;
+        cfg.enable_fourkhdhub = false;
+    });
+
+    let content = StremioContentId::parse("movie", "tt8888888").unwrap();
+    let (streams, _, _) = state
+        .hub
+        .resolve_streams_with_top_target(&content, "https://example.com")
+        .await
+        .unwrap();
+    assert_eq!(kari_hits.load(Ordering::SeqCst), 0, "Kari must not waste requests in DIRECT_LINK_MODE");
+    assert_eq!(streams.len(), 1, "open Dramachi stream must survive");
+    assert_eq!(streams[0].url, "https://cdn.open.example/cdn/movies/open_test.mp4");
+
+    srv.abort();
+    drop(state);
+    let _ = std::fs::remove_file(db_path);
+}
