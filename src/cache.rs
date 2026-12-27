@@ -20,8 +20,29 @@ pub struct CachedImdbMeta {
     pub tmdb_id: Option<u64>,
     #[serde(default)]
     pub anilist_id: Option<u64>,
+    #[serde(default)]
+    pub genres: Vec<String>,
     pub episode_titles: HashMap<String, String>,
     pub updated_at: u64,
+}
+
+impl CachedImdbMeta {
+    /// Returns true when metadata indicates an animated/anime title (or when genres are
+    /// unavailable so we don't drop legitimate anime from sparse metadata).
+    /// Prevents anime-only providers (Miruro, Aniwatch, Consumet) from polluting live-action
+    /// movies and TV series like "From" or "Triangle".
+    pub fn is_likely_anime(&self) -> bool {
+        if self.anilist_id.is_some() {
+            return true;
+        }
+        if self.genres.is_empty() {
+            return true;
+        }
+        self.genres.iter().any(|g| {
+            let low = g.trim().to_ascii_lowercase();
+            low == "animation" || low == "anime"
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

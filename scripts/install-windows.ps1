@@ -88,13 +88,33 @@ try {
 } catch {}
 
 $DownloadUrl = "https://github.com/$Repo/releases/latest/download/$AssetName"
+$SumsUrl     = "https://github.com/$Repo/releases/latest/download/SHA256SUMS.txt"
+$SumsPath    = Join-Path $InstallDir 'SHA256SUMS.txt'
 Write-Host "[*] Downloading latest Windows release from $DownloadUrl ..." -ForegroundColor Cyan
 try {
     Invoke-FileDownload -Url $DownloadUrl -Destination $BinPath
+    Invoke-FileDownload -Url $SumsUrl -Destination $SumsPath
 } catch {
     Write-Host "[!] $($_.Exception.Message). Make sure a GitHub Release exists at https://github.com/$Repo/releases" -ForegroundColor Red
     exit 1
 }
+
+# Verify SHA-256 checksum against the release SHA256SUMS.txt before executing
+$expectedLine = Get-Content -Path $SumsPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($AssetName))$" } | Select-Object -First 1
+if (-not $expectedLine) {
+    Remove-Item $BinPath, $SumsPath -Force -ErrorAction SilentlyContinue
+    Write-Host "[!] SHA-256 verification failed: $AssetName not found in SHA256SUMS.txt. Aborting." -ForegroundColor Red
+    exit 1
+}
+$expectedHash = ($expectedLine -split '\s+')[0].Trim().ToLowerInvariant()
+$actualHash   = (Get-FileHash -Path $BinPath -Algorithm SHA256).Hash.ToLowerInvariant()
+Remove-Item $SumsPath -Force -ErrorAction SilentlyContinue
+if ($actualHash -ne $expectedHash) {
+    Remove-Item $BinPath -Force -ErrorAction SilentlyContinue
+    Write-Host "[!] SHA-256 mismatch! Expected $expectedHash, got $actualHash. Deleted binary and aborted." -ForegroundColor Red
+    exit 1
+}
+Write-Host "[OK] SHA-256 verified: $actualHash" -ForegroundColor Green
 
 # Create .env on first install; preserve existing SECRET_KEY on updates and enable LAN binding
 if (Test-Path $EnvPath) {
@@ -212,6 +232,7 @@ if ($LanIp -and $BindAddr -eq '0.0.0.0') {
 Write-Host " Health Check                : http://127.0.0.1:7000/$SecretKey/health" -ForegroundColor Gray
 Write-Host " Logs                        : $LogPath" -ForegroundColor Gray
 Write-Host ' Stop all                    : Stop-Process -Name moviebox-stremio-addon,cloudflared -ErrorAction SilentlyContinue' -ForegroundColor Gray
+Write-Host ' Privacy                     : Keep your manifest URL private (it contains your SECRET_KEY).' -ForegroundColor Yellow
 if ($BindAddr -eq '0.0.0.0' -and -not $fwConfigured -and -not $TunnelUrl) {
     Write-Host ''
     Write-Host ' [!] If LAN devices cannot connect, run once in Admin PowerShell:' -ForegroundColor Yellow

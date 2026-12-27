@@ -69,6 +69,31 @@ pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000" 2>/dev
 
 echo "[*] Downloading latest Linux x86_64 musl release from ${DOWNLOAD_URL}..."
 curl -fSL --retry 3 --retry-delay 2 "${DOWNLOAD_URL}" -o "${ASSET}"
+curl -fSL --retry 3 --retry-delay 2 "https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt" -o "SHA256SUMS.txt"
+
+EXPECTED_HASH="$(awk -v f="${ASSET}" '$2 == f || $2 == "*"f {print tolower($1); exit}' SHA256SUMS.txt)"
+if [ -z "${EXPECTED_HASH}" ]; then
+  rm -f "${ASSET}" SHA256SUMS.txt
+  echo "[!] SHA-256 verification failed: ${ASSET} missing from SHA256SUMS.txt. Aborting." >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_HASH="$(sha256sum "${ASSET}" | awk '{print tolower($1)}')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_HASH="$(shasum -a 256 "${ASSET}" | awk '{print tolower($1)}')"
+else
+  rm -f "${ASSET}" SHA256SUMS.txt
+  echo "[!] Neither sha256sum nor shasum found to verify download. Aborting." >&2
+  exit 1
+fi
+rm -f SHA256SUMS.txt
+if [ "${ACTUAL_HASH}" != "${EXPECTED_HASH}" ]; then
+  rm -f "${ASSET}"
+  echo "[!] SHA-256 mismatch! Expected ${EXPECTED_HASH}, got ${ACTUAL_HASH}. Deleted archive and aborted." >&2
+  exit 1
+fi
+echo "[OK] SHA-256 verified: ${ACTUAL_HASH}"
+
 tar -xzf "${ASSET}"
 rm -f "${ASSET}"
 chmod +x "${INSTALL_DIR}/moviebox-stremio-addon"
@@ -213,5 +238,6 @@ if [ -n "${LAN_IP}" ] && [ "${BIND_ADDR}" = "0.0.0.0" ]; then
 fi
 echo " Health Check                     : http://127.0.0.1:7000/${SECRET_KEY}/health"
 echo " Logs                             : ${INSTALL_DIR}/addon.log"
+echo " Privacy                          : Keep your manifest URL private (it contains your SECRET_KEY)."
 echo " Re-run this script anytime to update or get a fresh HTTPS URL."
 echo "============================================================"

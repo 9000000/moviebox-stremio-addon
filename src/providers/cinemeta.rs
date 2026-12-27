@@ -70,6 +70,8 @@ struct CinemetaMetaPayload {
     year: Option<serde_json::Value>,
     #[serde(alias = "moviedb_id")]
     moviedb_id: Option<serde_json::Value>,
+    genres: Option<Vec<String>>,
+    genre: Option<Vec<String>>,
     videos: Option<Vec<CinemetaVideo>>,
 }
 
@@ -90,7 +92,9 @@ pub async fn resolve_imdb_meta(
 ) -> Result<CachedImdbMeta> {
     if let Some(hit) = cache.get_imdb_meta(&content.imdb_id, CINEMETA_CACHE_TTL_SECS) {
         let miss_key = format!("tmdb_miss:{}", content.imdb_id);
-        if hit.tmdb_id.is_some() || cache.get_kv(&miss_key).is_some() {
+        let genre_miss_key = format!("genres_miss:{}", content.imdb_id);
+        let has_genre_info = !hit.genres.is_empty() || cache.get_kv(&genre_miss_key).is_some();
+        if has_genre_info && (hit.tmdb_id.is_some() || cache.get_kv(&miss_key).is_some()) {
             return Ok(hit);
         }
     }
@@ -115,6 +119,14 @@ pub async fn resolve_imdb_meta(
 
     let year = extract_year(meta.year.as_ref(), meta.release_info.as_deref());
     let tmdb_id = extract_u64(meta.moviedb_id.as_ref());
+    let genres: Vec<String> = meta
+        .genres
+        .or(meta.genre)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
     let mut episode_titles = HashMap::new();
     if let Some(videos) = meta.videos {
         for v in videos {
@@ -135,12 +147,16 @@ pub async fn resolve_imdb_meta(
         year,
         tmdb_id,
         anilist_id: None,
+        genres,
         episode_titles,
         updated_at: now_unix_secs(),
     };
     cache.put_imdb_meta(&cached);
     if tmdb_id.is_none() {
         cache.put_kv(&format!("tmdb_miss:{}", content.imdb_id), "1", 24 * 3600);
+    }
+    if cached.genres.is_empty() {
+        cache.put_kv(&format!("genres_miss:{}", content.imdb_id), "1", 24 * 3600);
     }
     Ok(cached)
 }

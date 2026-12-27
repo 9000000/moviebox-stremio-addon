@@ -472,8 +472,11 @@ impl ProviderHub {
             });
         }
 
+        let allow_anime_providers = meta.is_likely_anime();
+
         // Aniwatch-API (Primary anime provider — HiAnime/Zoro v2, +1000 ranking tier)
-        if self.config.enable_aniwatch
+        if allow_anime_providers
+            && self.config.enable_aniwatch
             && self.aniwatch.is_configured()
             && !self.metrics.is_provider_cooling("aniwatch")
         {
@@ -489,8 +492,11 @@ impl ProviderHub {
             });
         }
 
-        // Miruro (Anime primary fallback — heavily prioritized when Aniwatch/Consumet miss)
-        if self.config.enable_miruro && !self.metrics.is_provider_cooling("miruro") {
+        // Miruro (Anime primary fallback — only run on Animation/Anime titles to avoid false matches on live-action shows like "From")
+        if allow_anime_providers
+            && self.config.enable_miruro
+            && !self.metrics.is_provider_cooling("miruro")
+        {
             let mr = Arc::clone(&self.miruro);
             let meta = meta.clone();
             let season = content.season;
@@ -602,7 +608,8 @@ impl ProviderHub {
         }
 
         // Consumet API (Anime primary — English Dub / Original Sub)
-        if self.config.enable_consumet
+        if allow_anime_providers
+            && self.config.enable_consumet
             && self.consumet.is_configured()
             && !self.metrics.is_provider_cooling("consumet")
         {

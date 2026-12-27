@@ -104,6 +104,38 @@ See [`.env.example`](.env.example) for all options. Key toggles:
 
 ---
 
+## Security, Verification & Build from Source
+
+See [`SECURITY.md`](SECURITY.md) for the full security model. Every release binary is compiled transparently by GitHub Actions with **SHA-256 checksum verification** built into all three installers and **GitHub Build Provenance Attestations**.
+
+### Safer / Local-Only Install (No Public Tunnel, Localhost Only)
+If you only want to test locally on the same PC without opening a Cloudflare tunnel or LAN port:
+```powershell
+$env:LOCAL_ONLY = '1'; $env:DISABLE_TUNNEL = '1'
+irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 | iex
+```
+
+### Inspect Before Running (Instead of Piping Directly)
+```powershell
+curl.exe -fSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 -o install-windows.ps1
+notepad install-windows.ps1   # review the script first
+.\install-windows.ps1
+```
+
+### Verify Binary Provenance (GitHub CLI)
+```bash
+gh attestation verify moviebox-stremio-addon-windows-x86_64.exe --repo Boss17536/moviebox-stremio-addon
+```
+
+### Build from Source (No Prebuilt Binaries)
+```bash
+git clone https://github.com/Boss17536/moviebox-stremio-addon.git
+cd moviebox-stremio-addon
+cargo run --release
+```
+
+---
+
 ## Player & Codec Compatibility Disclaimer
 
 Streams packaged as **`MKV`**, **`HEVC` (H.265)**, or **`EAC3` / `DTS` / `TrueHD`** are marked with `behaviorHints.notWebReady: true` (`Ext/HW` badge). They **will not play in Stremio Web's browser HTML5 player** and may fail on some Smart TV web players. Use **Stremio Desktop**, the **Stremio Android app**, or an external player (**VLC** / **mpv** / **ExoPlayer**) for full codec support.

@@ -1757,6 +1757,7 @@ async fn test_phase2_new_provider_parsers_and_consumet() {
         year: Some(2013),
         tmdb_id: Some(1429),
         anilist_id: Some(16498),
+        genres: vec!["Animation".to_string()],
         episode_titles: HashMap::new(),
         updated_at: now_unix_secs(),
     };
@@ -1885,6 +1886,7 @@ async fn test_aniwatch_superembed_smashystream_and_direct_link_mode() {
         year: Some(2019),
         tmdb_id: Some(85937),
         anilist_id: Some(101922),
+        genres: vec!["Animation".to_string()],
         episode_titles: HashMap::new(),
         updated_at: now_unix_secs(),
     };
@@ -2194,6 +2196,7 @@ async fn test_vidora_fail_closed_on_429_worker_quota() {
         year: Some(2010),
         tmdb_id: Some(27205),
         anilist_id: None,
+        genres: vec!["Action".to_string(), "Sci-Fi".to_string()],
         episode_titles: HashMap::new(),
         updated_at: now_unix_secs(),
     };

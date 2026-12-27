@@ -229,7 +229,7 @@ impl MiruroClient {
             let mut best: Option<(i32, MiruroSearchItem)> = None;
             for it in items {
                 let score = title_similarity_score(&meta.title, &it.title);
-                if score >= 65 && best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                if score >= 82 && best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
                     best = Some((score, it));
                 }
             }
