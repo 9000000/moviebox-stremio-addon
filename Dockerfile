@@ -14,12 +14,14 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
 
 COPY src ./src
 COPY tests ./tests
-RUN cargo build --release --bin moviebox-stremio-addon
+RUN rm -rf target/release/moviebox-stremio-addon target/release/deps/moviebox_stremio_addon* target/release/deps/libmoviebox_stremio_addon* \
+    && touch src/main.rs src/lib.rs \
+    && cargo build --release --bin moviebox-stremio-addon
 
 # Stage 2: Minimal Alpine runner
 FROM alpine:latest AS runtime
 
-RUN apk add --no-cache ca-certificates curl \
+RUN apk add --no-cache ca-certificates curl libgcc \
     && addgroup -S -g 10001 addon \
     && adduser -S -u 10001 -G addon -h /app addon
 
