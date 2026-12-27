@@ -1,6 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
 
+main() {
 REPO="${ADDON_REPO:-Boss17536/moviebox-stremio-addon}"
 INSTALL_DIR="${ADDON_DIR:-$HOME/moviebox-stremio-addon}"
 BIND_ADDR="0.0.0.0"
@@ -48,15 +49,25 @@ wait_for_tunnel_url() {
 }
 
 echo "[*] Acquiring Termux wake lock..."
-termux-wake-lock 2>/dev/null || echo "[!] termux-wake-lock unavailable (continuing)"
+termux-wake-lock </dev/null >/dev/null 2>&1 || true
 
-echo "[*] Installing dependencies (curl, tar, openssl-tool, tmux)..."
-pkg update -y >/dev/null 2>&1 || true
-pkg install -y curl tar openssl-tool tmux >/dev/null 2>&1 || pkg install -y curl tar openssl-tool >/dev/null
-
+# Install only missing packages (skip slow pkg update unless install fails)
+MISSING_PKGS=()
+command -v curl >/dev/null 2>&1 || MISSING_PKGS+=(curl)
+command -v tar >/dev/null 2>&1 || MISSING_PKGS+=(tar)
+command -v openssl >/dev/null 2>&1 || MISSING_PKGS+=(openssl-tool)
+command -v tmux >/dev/null 2>&1 || MISSING_PKGS+=(tmux)
 if [ "${ENABLE_TUNNEL}" = "1" ] && ! command -v cloudflared >/dev/null 2>&1; then
-  echo "[*] Installing cloudflared for universal HTTPS access..."
-  pkg install -y cloudflared >/dev/null 2>&1 || echo "[!] Could not install cloudflared from pkg. Continuing with local/LAN URLs only."
+  MISSING_PKGS+=(cloudflared)
+fi
+
+if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+  echo "[*] Installing missing packages: ${MISSING_PKGS[*]}..."
+  export DEBIAN_FRONTEND=noninteractive
+  if ! apt-get install -y -qq -o Dpkg::Options::="--force-confold" "${MISSING_PKGS[@]}" </dev/null >/dev/null 2>&1; then
+    apt-get update -qq </dev/null >/dev/null 2>&1 || true
+    apt-get install -y -qq -o Dpkg::Options::="--force-confold" "${MISSING_PKGS[@]}" </dev/null >/dev/null 2>&1 || true
+  fi
 fi
 
 mkdir -p "${INSTALL_DIR}/data"
@@ -70,9 +81,9 @@ if command -v tmux >/dev/null 2>&1; then
   tmux kill-session -t moviebox-tunnel 2>/dev/null || true
 fi
 
-echo "[*] Downloading latest Android aarch64 release from ${DOWNLOAD_URL}..."
-curl -fSL --retry 3 --retry-delay 2 "${DOWNLOAD_URL}" -o "${ASSET}"
-curl -fSL --retry 3 --retry-delay 2 "https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt" -o "SHA256SUMS.txt"
+echo "[*] Downloading latest Android aarch64 release..."
+curl -fSL --connect-timeout 10 --retry 3 --retry-delay 2 "${DOWNLOAD_URL}" -o "${ASSET}"
+curl -fSL --connect-timeout 10 --retry 3 --retry-delay 2 "https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt" -o "SHA256SUMS.txt"
 
 EXPECTED_HASH="$(awk -v f="${ASSET}" '$2 == f || $2 == "*"f {print tolower($1); exit}' SHA256SUMS.txt)"
 if [ -z "${EXPECTED_HASH}" ]; then
@@ -126,7 +137,7 @@ TUNNEL_LOG="${TUNNEL_LOG}"
 URL_FILE="${URL_FILE}"
 ENABLE_TUNNEL="${ENABLE_TUNNEL}"
 
-termux-wake-lock 2>/dev/null || true
+termux-wake-lock </dev/null >/dev/null 2>&1 || true
 cd "\${INSTALL_DIR}" || exit 1
 
 SECRET_KEY="\$(grep -E '^SECRET_KEY=' "\${INSTALL_DIR}/.env" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
@@ -139,7 +150,7 @@ if command -v tmux >/dev/null 2>&1; then
   tmux kill-session -t moviebox-tunnel 2>/dev/null || true
   tmux new-session -d -s moviebox-addon "while true; do cd '\${INSTALL_DIR}' && ./moviebox-stremio-addon >> addon.log 2>&1; sleep 3; done"
 else
-  nohup bash -c "while true; do cd '\${INSTALL_DIR}' && ./moviebox-stremio-addon >> addon.log 2>&1; sleep 3; done" >/dev/null 2>&1 &
+  nohup bash -c "while true; do cd '\${INSTALL_DIR}' && ./moviebox-stremio-addon >> addon.log 2>&1; sleep 3; done" </dev/null >/dev/null 2>&1 &
 fi
 
 rm -f "\${TUNNEL_LOG}"
@@ -147,7 +158,7 @@ if [ "\${ENABLE_TUNNEL}" = "1" ] && command -v cloudflared >/dev/null 2>&1; then
   if command -v tmux >/dev/null 2>&1; then
     tmux new-session -d -s moviebox-tunnel "while true; do cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000 > '\${TUNNEL_LOG}' 2>&1; sleep 5; done"
   else
-    nohup bash -c "while true; do cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000 > '\${TUNNEL_LOG}' 2>&1; sleep 5; done" >/dev/null 2>&1 &
+    nohup bash -c "while true; do cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000 > '\${TUNNEL_LOG}' 2>&1; sleep 5; done" </dev/null >/dev/null 2>&1 &
   fi
 fi
 
@@ -163,7 +174,7 @@ fi
     fi
     sleep 0.5
   done
-) >/dev/null 2>&1 &
+) </dev/null >/dev/null 2>&1 &
 EOF
 chmod +x "${START_SCRIPT}"
 
@@ -185,7 +196,7 @@ if [ "${NO_BOOT:-0}" != "1" ]; then
   mkdir -p "${BOOT_DIR}"
   cat > "${BOOT_SCRIPT}" <<EOF
 #!/data/data/com.termux/files/usr/bin/bash
-termux-wake-lock 2>/dev/null || true
+termux-wake-lock </dev/null >/dev/null 2>&1 || true
 sleep 5
 exec "${START_SCRIPT}"
 EOF
@@ -206,12 +217,12 @@ alias mblog='tail -f ${INSTALL_DIR}/addon.log'
 EOF
 fi
 
-echo "[*] Starting moviebox-stremio-addon & HTTPS tunnel in background (with auto-restart)..."
-bash "${START_SCRIPT}"
+echo "[*] Starting moviebox-stremio-addon & HTTPS tunnel in background..."
+bash "${START_SCRIPT}" </dev/null
 
 TUNNEL_URL=""
 if [ "${ENABLE_TUNNEL}" = "1" ] && command -v cloudflared >/dev/null 2>&1; then
-  echo "[*] Waiting for Cloudflare HTTPS Tunnel URL (takes ~5 seconds)..."
+  echo "[*] Waiting for Cloudflare HTTPS Tunnel URL (~5s)..."
   TUNNEL_URL="$(wait_for_tunnel_url "${TUNNEL_LOG}" || true)"
   if [ -n "${TUNNEL_URL}" ]; then
     echo "${TUNNEL_URL}/${SECRET_KEY}/manifest.json" > "${URL_FILE}"
@@ -246,3 +257,6 @@ echo "                                  so this starts automatically when your p
 echo " Stay Alive Tip                 : Android Settings -> Apps -> Termux -> Battery -> Unrestricted"
 echo " Privacy                        : Keep your manifest URL private (it contains your SECRET_KEY)."
 echo "============================================================"
+}
+
+main "$@"
