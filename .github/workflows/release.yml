@@ -138,4 +138,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### Quick Install (Recommended — Includes Automatic HTTPS Tunnel for Phones & TVs)
+            You do **not** need to download the binaries below manually. Just paste the one-line installer from the [Quick Start Guide](https://github.com/Boss17536/moviebox-stremio-addon#quick-start-one-command) for Windows, Linux, or Android (Termux).
+
+            - **Windows `.exe` direct run**: Double-clicking `moviebox-stremio-addon-windows-x86_64.exe` automatically creates a `.env` file and displays your local PC Stremio/Nuvio URL in the console window.
           files: dist/*
