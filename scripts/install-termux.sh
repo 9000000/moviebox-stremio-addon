@@ -51,22 +51,20 @@ wait_for_tunnel_url() {
 echo "[*] Acquiring Termux wake lock..."
 termux-wake-lock </dev/null >/dev/null 2>&1 || true
 
-# Install only missing packages (skip slow pkg update unless install fails)
+# Install only truly missing packages (no openssl-tool or tmux needed)
 MISSING_PKGS=()
 command -v curl >/dev/null 2>&1 || MISSING_PKGS+=(curl)
 command -v tar >/dev/null 2>&1 || MISSING_PKGS+=(tar)
-command -v openssl >/dev/null 2>&1 || MISSING_PKGS+=(openssl-tool)
-command -v tmux >/dev/null 2>&1 || MISSING_PKGS+=(tmux)
 if [ "${ENABLE_TUNNEL}" = "1" ] && ! command -v cloudflared >/dev/null 2>&1; then
   MISSING_PKGS+=(cloudflared)
 fi
 
 if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
-  echo "[*] Installing missing packages: ${MISSING_PKGS[*]}..."
+  echo "[*] Installing ${MISSING_PKGS[*]} (one-time)..."
   export DEBIAN_FRONTEND=noninteractive
-  if ! apt-get install -y -qq -o Dpkg::Options::="--force-confold" "${MISSING_PKGS[@]}" </dev/null >/dev/null 2>&1; then
-    apt-get update -qq </dev/null >/dev/null 2>&1 || true
-    apt-get install -y -qq -o Dpkg::Options::="--force-confold" "${MISSING_PKGS[@]}" </dev/null >/dev/null 2>&1 || true
+  if ! apt-get install -y -o Dpkg::Options::="--force-confold" "${MISSING_PKGS[@]}" </dev/null; then
+    apt-get update </dev/null || true
+    apt-get install -y -o Dpkg::Options::="--force-confold" "${MISSING_PKGS[@]}" </dev/null || echo "[!] Could not install ${MISSING_PKGS[*]}. Continuing..."
   fi
 fi
 
