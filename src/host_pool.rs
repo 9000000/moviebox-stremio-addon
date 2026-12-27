@@ -37,14 +37,17 @@ impl HostPool {
         }
     }
 
-    /// Build a persistent warm HTTP/2 + keep-alive reqwest Client for API & metadata calls.
+    /// Build a persistent warm HTTP/2 + keep-alive reqwest Client for API, metadata, probe, and HLS manifest calls.
     pub fn build_api_client() -> reqwest::Client {
         reqwest::Client::builder()
-            .pool_max_idle_per_host(16)
-            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(32)
+            .pool_idle_timeout(Duration::from_secs(120))
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
             .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::limited(8))
@@ -121,6 +124,39 @@ impl HostPool {
 
     pub fn snapshot(&self) -> Vec<HostMetrics> {
         self.hosts.lock().unwrap().clone()
+    }
+
+    /// Dynamically replace the active host list in memory (used by remote config auto-heal),
+    /// preserving health/EWMA metrics for hosts that remain in the list.
+    pub fn replace_hosts(&self, new_base_urls: Vec<String>) -> bool {
+        let mut cleaned = Vec::new();
+        for raw in new_base_urls {
+            let trimmed = raw.trim().trim_end_matches('/').to_string();
+            if !trimmed.is_empty() && !cleaned.contains(&trimmed) {
+                cleaned.push(trimmed);
+            }
+        }
+        if cleaned.is_empty() {
+            return false;
+        }
+        let mut guard = self.hosts.lock().unwrap();
+        let mut next = Vec::with_capacity(cleaned.len());
+        for (i, url) in cleaned.into_iter().enumerate() {
+            if let Some(existing) = guard.iter().find(|h| h.base_url == url) {
+                next.push(existing.clone());
+            } else {
+                next.push(HostMetrics {
+                    base_url: url,
+                    ewma_ms: 220.0 + (i as f64) * 20.0,
+                    consecutive_failures: 0,
+                    cooldown_until: None,
+                    successes: 0,
+                    failures: 0,
+                });
+            }
+        }
+        *guard = next;
+        true
     }
 
     /// Execute an upstream host call with hedged timeout on the top-2 fastest healthy hosts,
@@ -234,5 +270,5 @@ impl HostPool {
 }
 
 pub fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 403 | 406 | 407 | 429 | 500 | 502 | 503 | 504)
+    matches!(status, 403 | 406 | 407 | 429 | 451 | 500 | 502 | 503 | 504)
 }

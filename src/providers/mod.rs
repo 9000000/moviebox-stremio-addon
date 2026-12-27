@@ -1,40 +1,90 @@
+pub mod aniwatch;
+pub mod catflix;
 pub mod cinemeta;
+pub mod consumet;
 pub mod dramachi;
+pub mod embed_su;
 pub mod fourkhdhub;
+pub mod kari_upstream;
+pub mod miruro;
 pub mod moviebox;
+pub mod ollyembed;
 pub mod ranking;
+pub mod smashystream;
+pub mod superembed;
+pub mod videasy;
+pub mod vidora;
 
 use crate::cache::{
     CacheStore, CachedImdbMeta, CachedStreamBundle, RegisteredTarget, ResolvedStream,
     ResolvedSubtitle,
 };
 use crate::config::AppConfig;
+use crate::metrics::{classify_error, ProviderMetrics};
+use crate::providers::aniwatch::AniwatchClient;
+use crate::providers::catflix::CatflixClient;
 use crate::providers::cinemeta::{resolve_imdb_meta, StremioContentId};
+use crate::providers::consumet::ConsumetClient;
 use crate::providers::dramachi::DramachiClient;
+use crate::providers::embed_su::EmbedSuClient;
 use crate::providers::fourkhdhub::FourKhdHubClient;
+use crate::providers::kari_upstream::KariUpstreamClient;
+use crate::providers::miruro::MiruroClient;
 use crate::providers::moviebox::MovieBoxClient;
+use crate::providers::ollyembed::OllyEmbedClient;
 use crate::providers::ranking::{
-    filter_preferred_hindi_streams, format_stremio_stream, is_english_subtitle,
-    rank_streams_with_cap, StremioStream, StremioSubtitle,
+    filter_preferred_hindi_streams, format_stremio_stream_for_content, is_english_subtitle,
+    is_fast_english_1080p_hit, is_soft_grace_hit, rank_streams_with_cap,
+    sort_subtitles_english_first, StremioStream, StremioSubtitle,
 };
+use crate::providers::smashystream::SmashyStreamClient;
+use crate::providers::superembed::SuperEmbedClient;
+use crate::providers::videasy::VideasyClient;
+use crate::providers::vidora::VidoraClient;
+use crate::remote_config::RemoteConfigState;
 use crate::security::{now_unix_secs, TokenKind, TokenSigner};
 use anyhow::Result;
 use dashmap::{DashMap, DashSet};
+use regex::Regex;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use url::Url;
+
+struct TaskResult {
+    name: &'static str,
+    streams: Vec<ResolvedStream>,
+    subs: Vec<ResolvedSubtitle>,
+    latency_ms: u64,
+    err: Option<anyhow::Error>,
+}
 
 pub struct ProviderHub {
     pub config: Arc<AppConfig>,
     pub cache: Arc<CacheStore>,
     pub signer: TokenSigner,
     pub api_client: reqwest::Client,
-    pub moviebox: MovieBoxClient,
-    pub dramachi: DramachiClient,
-    pub fourkhdhub: FourKhdHubClient,
+    pub metrics: Arc<ProviderMetrics>,
+    pub remote_config: RemoteConfigState,
+    pub moviebox: Arc<MovieBoxClient>,
+    pub dramachi: Arc<DramachiClient>,
+    pub fourkhdhub: Arc<FourKhdHubClient>,
+    pub ollyembed: Arc<OllyEmbedClient>,
+    pub kari_upstream: Arc<KariUpstreamClient>,
+    pub embed_su: Arc<EmbedSuClient>,
+    pub aniwatch: Arc<AniwatchClient>,
+    pub superembed: Arc<SuperEmbedClient>,
+    pub smashystream: Arc<SmashyStreamClient>,
+    pub consumet: Arc<ConsumetClient>,
+    pub videasy: Arc<VideasyClient>,
+    pub vidora: Arc<VidoraClient>,
+    pub catflix: Arc<CatflixClient>,
+    pub miruro: Arc<MiruroClient>,
     prewarm_inflight: DashSet<String>,
     bundle_locks: DashMap<String, Arc<Mutex<()>>>,
 }
@@ -46,30 +96,147 @@ impl ProviderHub {
         signer: TokenSigner,
         api_client: reqwest::Client,
     ) -> Self {
-        let moviebox = MovieBoxClient::new(
+        let metrics = Arc::new(ProviderMetrics::new(config.provider_cooldown_secs));
+        Self::new_with_metrics(config, cache, signer, api_client, metrics)
+    }
+
+    pub fn new_with_metrics(
+        config: Arc<AppConfig>,
+        cache: Arc<CacheStore>,
+        signer: TokenSigner,
+        api_client: reqwest::Client,
+        metrics: Arc<ProviderMetrics>,
+    ) -> Self {
+        let allow_insecure = config.allow_insecure_test_upstream;
+        let moviebox = Arc::new(MovieBoxClient::new(
             api_client.clone(),
             config.moviebox_hosts.clone(),
             config.hedge_delay_ms,
             cache.clone(),
-        );
-        let dramachi = DramachiClient::new(
+        ));
+        let dramachi = Arc::new(DramachiClient::new(
             api_client.clone(),
             config.dramachi_url.clone(),
             cache.clone(),
-        );
-        let fourkhdhub = FourKhdHubClient::new(
+        ));
+        let fourkhdhub = Arc::new(FourKhdHubClient::new(
             api_client.clone(),
-            config.fourkhdhub_url.clone(),
+            config.fourkhdhub_hosts.clone(),
+            config.hedge_delay_ms,
             cache.clone(),
-        );
+        ));
+        let ollyembed = Arc::new(OllyEmbedClient::new(
+            api_client.clone(),
+            config.ollyembed_url.clone(),
+            config.ollyembed_servers_api.clone(),
+            config.tmdb_api_key.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+        let kari_upstream = Arc::new(KariUpstreamClient::new(
+            api_client.clone(),
+            config.movysx_api_base.clone(),
+            config.vidgold_api_base.clone(),
+            config.vidgold_player_base.clone(),
+            config.tmdb_api_key.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+        let embed_su = Arc::new(EmbedSuClient::new(
+            api_client.clone(),
+            config.embed_su_url.clone(),
+            config.vidsrc_url.clone(),
+            config.tmdb_api_key.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+        let aniwatch = Arc::new(AniwatchClient::new(
+            api_client.clone(),
+            config.aniwatch_api_urls.clone(),
+            config.hedge_delay_ms,
+            cache.clone(),
+            allow_insecure,
+        ));
+        let superembed = Arc::new(SuperEmbedClient::new(
+            api_client.clone(),
+            config.superembed_url.clone(),
+            config.tmdb_api_key.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+        let smashystream = Arc::new(SmashyStreamClient::new(
+            api_client.clone(),
+            config.smashystream_url.clone(),
+            config.tmdb_api_key.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+        let consumet = Arc::new(ConsumetClient::new(
+            api_client.clone(),
+            config.consumet_api_urls.clone(),
+            config.hedge_delay_ms,
+            cache.clone(),
+            allow_insecure,
+        ));
+        let videasy = Arc::new(VideasyClient::new(
+            api_client.clone(),
+            config.videasy_api_base.clone(),
+            config.videasy_player_base.clone(),
+            config.videasy_cap_pass.clone(),
+            config.tmdb_api_key.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+        let vidora = Arc::new(VidoraClient::new(
+            api_client.clone(),
+            config.vidora_site_base.clone(),
+            config.vidora_stream_base.clone(),
+            config.vidora_subs_base.clone(),
+            config.vidora_content_base.clone(),
+            config.tmdb_api_key.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+        let catflix = Arc::new(CatflixClient::new(
+            api_client.clone(),
+            config.catflix_site_base.clone(),
+            config.catflix_sources_base.clone(),
+            config.catflix_cdn_base.clone(),
+            config.catflix_subs_base.clone(),
+            config.catflix_cap_pass.clone(),
+            config.tmdb_api_key.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+        let miruro = Arc::new(MiruroClient::new(
+            api_client.clone(),
+            config.miruro_base.clone(),
+            cache.clone(),
+            allow_insecure,
+        ));
+
+        let has_remote_cfg = config.remote_config_url.is_some();
         Self {
             config,
             cache,
             signer,
             api_client,
+            metrics,
+            remote_config: RemoteConfigState::new(has_remote_cfg),
             moviebox,
             dramachi,
             fourkhdhub,
+            ollyembed,
+            kari_upstream,
+            embed_su,
+            aniwatch,
+            superembed,
+            smashystream,
+            consumet,
+            videasy,
+            vidora,
+            catflix,
+            miruro,
             prewarm_inflight: DashSet::new(),
             bundle_locks: DashMap::new(),
         }
@@ -102,15 +269,42 @@ impl ProviderHub {
         let mut out = Vec::with_capacity(ranked.len());
         let mut top_target_id: Option<String> = None;
         for stream in ranked {
-            let (target_id, play_url) = self.register_and_sign_stream(&stream, content, base_url);
-            if top_target_id.is_none() && !stream.is_dash {
-                top_target_id = Some(target_id);
+            if self.config.direct_link_mode {
+                // Zero-Egress Direct Link Mode: only emit open CDN links that do not require
+                // Referer, Origin, or Cookie headers (Stremio's native player will not send them).
+                if !is_direct_link_safe(&stream, self.config.allow_insecure_test_upstream) {
+                    continue;
+                }
+                out.push(format_stremio_stream_for_content(
+                    &stream,
+                    stream.url.clone(),
+                    cache_hit,
+                    &content.media_type,
+                    &content.imdb_id,
+                    content.season,
+                    content.episode,
+                ));
+            } else {
+                let (target_id, play_url) = self.register_and_sign_stream(&stream, content, base_url);
+                if top_target_id.is_none() && !stream.is_dash {
+                    top_target_id = Some(target_id);
+                }
+                out.push(format_stremio_stream_for_content(
+                    &stream,
+                    play_url,
+                    cache_hit,
+                    &content.media_type,
+                    &content.imdb_id,
+                    content.season,
+                    content.episode,
+                ));
             }
-            out.push(format_stremio_stream(&stream, play_url, cache_hit));
         }
 
-        if let Some(next_ep) = content.next_episode() {
-            self.trigger_next_episode_prewarm(next_ep);
+        if !self.config.direct_link_mode {
+            if let Some(next_ep) = content.next_episode() {
+                self.trigger_next_episode_prewarm(next_ep);
+            }
         }
 
         Ok((out, cache_hit, top_target_id))
@@ -127,14 +321,24 @@ impl ProviderHub {
             if self.config.english_subtitles_only && !is_english_subtitle(&sub.language) {
                 continue;
             }
-            let sub_url = self.register_and_sign_subtitle(sub, base_url);
+            let sub_url = if self.config.direct_link_mode {
+                let needs_headers = sub.referer.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                    || sub.origin.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                    || sub.cookie.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+                if needs_headers {
+                    continue;
+                }
+                sub.url.clone()
+            } else {
+                self.register_and_sign_subtitle(sub, base_url)
+            };
             out.push(StremioSubtitle {
                 id: format!("mb-sub-{idx}"),
                 url: sub_url,
                 lang: sub.language.clone(),
             });
         }
-        Ok(out)
+        Ok(sort_subtitles_english_first(out))
     }
 
     pub async fn resolve_bundle(&self, content: &StremioContentId) -> Result<(CachedStreamBundle, bool)> {
@@ -143,7 +347,6 @@ impl ProviderHub {
             return Ok((cached, true));
         }
 
-        // Coalesce concurrent requests (e.g. background prewarm + user click on S01E05)
         let lock = self
             .bundle_locks
             .entry(cache_key.clone())
@@ -176,117 +379,337 @@ impl ProviderHub {
         Ok((bundle, false))
     }
 
+    /// Happy Eyeballs + 800ms Soft-Grace Early Exit + Per-Provider 60s Circuit Breakers:
+    /// Spawns all enabled, non-cooling providers concurrently inside a `JoinSet`. When the first
+    /// 1080p+ English/Original HLS/MP4 stream arrives, we arm an 800ms soft-grace timer so other
+    /// fast providers can contribute competing streams, then abort slower stragglers and return.
     async fn query_all_providers(
         &self,
         meta: &CachedImdbMeta,
         content: &StremioContentId,
     ) -> (Vec<ResolvedStream>, Vec<ResolvedSubtitle>) {
-        const PROVIDER_TIMEOUT: Duration = Duration::from_secs(7);
-
-        let mb_fut = async {
-            let t0 = Instant::now();
-            let res = tokio::time::timeout(PROVIDER_TIMEOUT, async {
-                match self.moviebox.resolve_match(meta).await {
-                    Ok(m) => self
-                        .moviebox
-                        .fetch_streams_and_subs(&m, content.season, content.episode)
-                        .await
-                        .unwrap_or_default(),
-                    Err(e) => {
-                        debug!("MovieBox miss for {}: {e}", meta.imdb_id);
-                        (Vec::new(), Vec::new())
-                    }
-                }
-            })
-            .await;
-            match res {
-                Ok(out) => {
-                    debug!("MovieBox resolved {} streams in {}ms", out.0.len(), t0.elapsed().as_millis());
-                    out
-                }
-                Err(_) => {
-                    warn!("MovieBox timed out after {}ms for {}", t0.elapsed().as_millis(), meta.imdb_id);
-                    (Vec::new(), Vec::new())
-                }
-            }
-        };
-
-        let dr_fut = async {
-            if !self.config.enable_dramachi {
-                return Vec::new();
-            }
-            let t0 = Instant::now();
-            let res = tokio::time::timeout(PROVIDER_TIMEOUT, async {
-                match self.dramachi.resolve_match(meta).await {
-                    Ok(m) => self
-                        .dramachi
-                        .fetch_streams(&m, content.season, content.episode, self.config.hindi_only)
-                        .await
-                        .unwrap_or_default(),
-                    Err(e) => {
-                        debug!("Dramachi miss for {}: {e}", meta.imdb_id);
-                        Vec::new()
-                    }
-                }
-            })
-            .await;
-            match res {
-                Ok(out) => {
-                    debug!("Dramachi resolved {} streams in {}ms", out.len(), t0.elapsed().as_millis());
-                    out
-                }
-                Err(_) => {
-                    warn!("Dramachi timed out after {}ms for {}", t0.elapsed().as_millis(), meta.imdb_id);
-                    Vec::new()
-                }
-            }
-        };
-
-        let hd_fut = async {
-            if !self.config.enable_fourkhdhub {
-                return Vec::new();
-            }
-            let t0 = Instant::now();
-            let res = tokio::time::timeout(PROVIDER_TIMEOUT, async {
-                match self.fourkhdhub.resolve_match(meta).await {
-                    Ok(m) => self
-                        .fourkhdhub
-                        .fetch_streams(&m, content.season, content.episode, self.config.hindi_only)
-                        .await
-                        .unwrap_or_default(),
-                    Err(e) => {
-                        debug!("4KHDHub miss for {}: {e}", meta.imdb_id);
-                        Vec::new()
-                    }
-                }
-            })
-            .await;
-            match res {
-                Ok(out) => {
-                    debug!("4KHDHub resolved {} streams in {}ms", out.len(), t0.elapsed().as_millis());
-                    out
-                }
-                Err(_) => {
-                    warn!("4KHDHub timed out after {}ms for {}", t0.elapsed().as_millis(), meta.imdb_id);
-                    Vec::new()
-                }
-            }
-        };
-
+        const HARD_TIMEOUT: Duration = Duration::from_secs(7);
         let t_all = Instant::now();
-        let ((mb_streams, mb_subs), dr_streams, hd_streams) = tokio::join!(mb_fut, dr_fut, hd_fut);
+        let mut set: JoinSet<TaskResult> = JoinSet::new();
+
+        // MovieBox (primary signed mobile BFF)
+        if !self.metrics.is_provider_cooling("mb") {
+            let mb = Arc::clone(&self.moviebox);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = match mb.resolve_match(&meta).await {
+                    Ok(m) => mb.fetch_streams_and_subs(&m, season, episode).await,
+                    Err(e) => Err(e),
+                };
+                let (streams, subs, err) = unpack_pair("MovieBox", &meta.imdb_id, res);
+                TaskResult { name: "mb", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // KariUpstream (MovySX + VidGold)
+        if self.config.enable_kari_upstream && !self.metrics.is_provider_cooling("kari") {
+            let kari = Arc::clone(&self.kari_upstream);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = kari.fetch_streams_and_subs(&meta, season, episode).await;
+                let (streams, subs, err) = unpack_pair("KariUpstream", &meta.imdb_id, res);
+                TaskResult { name: "kari", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // Aniwatch-API (Primary anime provider — HiAnime/Zoro v2, +1000 ranking tier)
+        if self.config.enable_aniwatch
+            && self.aniwatch.is_configured()
+            && !self.metrics.is_provider_cooling("aniwatch")
+        {
+            let aw = Arc::clone(&self.aniwatch);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = aw.fetch_streams_and_subs(&meta, season, episode).await;
+                let (streams, subs, err) = unpack_pair("Aniwatch", &meta.imdb_id, res);
+                TaskResult { name: "aniwatch", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // Miruro (Anime primary fallback — heavily prioritized when Aniwatch/Consumet miss)
+        if self.config.enable_miruro && !self.metrics.is_provider_cooling("miruro") {
+            let mr = Arc::clone(&self.miruro);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = mr.fetch_streams_and_subs(&meta, season, episode).await;
+                let (streams, subs, err) = unpack_pair("Miruro", &meta.imdb_id, res);
+                TaskResult { name: "miruro", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // Vidora (Prism mbox + natsuki subs + optional Aphrodite)
+        if self.config.enable_vidora && !self.metrics.is_provider_cooling("vidora") {
+            let vd = Arc::clone(&self.vidora);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = vd.fetch_streams_and_subs(&meta, season, episode).await;
+                let (streams, subs, err) = unpack_pair("Vidora", &meta.imdb_id, res);
+                TaskResult { name: "vidora", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // Videasy (requires x-cap-pass when gated upstream; graceful 401/403 cooldown)
+        if self.config.enable_videasy && !self.metrics.is_provider_cooling("videasy") {
+            let ve = Arc::clone(&self.videasy);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = ve.fetch_streams(&meta, season, episode).await;
+                let (streams, err) = unpack_streams("Videasy", &meta.imdb_id, res);
+                TaskResult { name: "videasy", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // Catflix (granite subs + ZCDN/lanes when cap pass configured)
+        if self.config.enable_catflix && !self.metrics.is_provider_cooling("catflix") {
+            let cf = Arc::clone(&self.catflix);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = cf.fetch_streams_and_subs(&meta, season, episode).await;
+                let (streams, subs, err) = unpack_pair("Catflix", &meta.imdb_id, res);
+                TaskResult { name: "catflix", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // OllyEmbed
+        if self.config.enable_ollyembed && !self.metrics.is_provider_cooling("oe") {
+            let oe = Arc::clone(&self.ollyembed);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = oe.fetch_streams(&meta, season, episode).await;
+                let (streams, err) = unpack_streams("OllyEmbed", &meta.imdb_id, res);
+                TaskResult { name: "oe", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // SuperEmbed (multiembed.mov fallback)
+        if self.config.enable_superembed && !self.metrics.is_provider_cooling("superembed") {
+            let se = Arc::clone(&self.superembed);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = se.fetch_streams(&meta, season, episode).await;
+                let (streams, err) = unpack_streams("SuperEmbed", &meta.imdb_id, res);
+                TaskResult { name: "superembed", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // SmashyStream (embed.smashystream.com fallback)
+        if self.config.enable_smashystream && !self.metrics.is_provider_cooling("smashystream") {
+            let sm = Arc::clone(&self.smashystream);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = sm.fetch_streams(&meta, season, episode).await;
+                let (streams, err) = unpack_streams("SmashyStream", &meta.imdb_id, res);
+                TaskResult { name: "smashystream", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // Embed.su / VidSrc fallback
+        if self.config.enable_embed_su && !self.metrics.is_provider_cooling("embed_su") {
+            let es = Arc::clone(&self.embed_su);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = es.fetch_streams_and_subs(&meta, season, episode).await;
+                let (streams, subs, err) = unpack_pair("EmbedSu", &meta.imdb_id, res);
+                TaskResult { name: "embed_su", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // Consumet API (Anime primary — English Dub / Original Sub)
+        if self.config.enable_consumet
+            && self.consumet.is_configured()
+            && !self.metrics.is_provider_cooling("consumet")
+        {
+            let cn = Arc::clone(&self.consumet);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = cn.fetch_streams_and_subs(&meta, season, episode).await;
+                let (streams, subs, err) = unpack_pair("Consumet", &meta.imdb_id, res);
+                TaskResult { name: "consumet", streams, subs, latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // Dramachi
+        if self.config.enable_dramachi && !self.metrics.is_provider_cooling("dr") {
+            let dr = Arc::clone(&self.dramachi);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            let hindi_only = self.config.hindi_only;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = match dr.resolve_match(&meta).await {
+                    Ok(m) => dr.fetch_streams(&m, season, episode, hindi_only).await,
+                    Err(e) => Err(e),
+                };
+                let (streams, err) = unpack_streams("Dramachi", &meta.imdb_id, res);
+                TaskResult { name: "dr", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        // 4KHDHub (.dad / .fans HostPool failover)
+        if self.config.enable_fourkhdhub && !self.metrics.is_provider_cooling("4kh") {
+            let hd = Arc::clone(&self.fourkhdhub);
+            let meta = meta.clone();
+            let season = content.season;
+            let episode = content.episode;
+            let hindi_only = self.config.hindi_only;
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let res = match hd.resolve_match(&meta).await {
+                    Ok(m) => hd.fetch_streams(&m, season, episode, hindi_only).await,
+                    Err(e) => Err(e),
+                };
+                let (streams, err) = unpack_streams("4KHDHub", &meta.imdb_id, res);
+                TaskResult { name: "4kh", streams, subs: Vec::new(), latency_ms: t0.elapsed().as_millis() as u64, err }
+            });
+        }
+
+        let mut streams = Vec::new();
+        let mut subs = Vec::new();
+        let mut seen_urls = HashSet::new();
+        let mut seen_subs = HashSet::new();
+        let mut early_exit_reason: Option<&'static str> = None;
+        let mut soft_grace_armed_by: Option<&'static str> = None;
+        let mut soft_grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let deadline = tokio::time::sleep(HARD_TIMEOUT);
+        tokio::pin!(deadline);
+
+        loop {
+            if set.is_empty() {
+                break;
+            }
+            tokio::select! {
+                biased;
+
+                res = set.join_next() => {
+                    let Some(Ok(tr)) = res else {
+                        continue;
+                    };
+                    let stream_count = tr.streams.len();
+                    let (status_err, is_timeout, is_other) = match tr.err {
+                        Some(ref e) => {
+                            let (code, to) = classify_error(e);
+                            let other = code.is_none() && !to && !is_catalog_miss(e);
+                            (code, to, other)
+                        }
+                        None => (None, false, false),
+                    };
+                    self.metrics.record_provider_outcome(
+                        tr.name,
+                        tr.latency_ms,
+                        stream_count,
+                        status_err,
+                        is_timeout,
+                        is_other,
+                    );
+
+                    let mut qualified_hit = false;
+                    let mut fast_english_hit = false;
+                    for s in tr.streams {
+                        if is_fast_english_1080p_hit(&s) {
+                            fast_english_hit = true;
+                            qualified_hit = true;
+                        } else if is_soft_grace_hit(&s) {
+                            qualified_hit = true;
+                        }
+                        if seen_urls.insert(s.url.clone()) {
+                            streams.push(s);
+                        }
+                    }
+                    for sub in tr.subs {
+                        if seen_subs.insert(sub.url.clone()) {
+                            subs.push(sub);
+                        }
+                    }
+
+                    let grace_dur = Duration::from_millis(self.config.soft_grace_ms);
+                    // Aggressive Early-Exit: any verified 1080p+ English stream arriving in <800ms
+                    // immediately aborts all other pending tasks (never risks hitting the 7s deadline).
+                    if fast_english_hit && !self.config.hindi_only && t_all.elapsed() < grace_dur {
+                        early_exit_reason = Some(tr.name);
+                        set.abort_all();
+                        break;
+                    }
+
+                    if qualified_hit && !self.config.hindi_only && soft_grace_sleep.is_none() {
+                        soft_grace_armed_by = Some(tr.name);
+                        if self.config.soft_grace_ms == 0 {
+                            early_exit_reason = Some(tr.name);
+                            set.abort_all();
+                            break;
+                        }
+                        soft_grace_sleep = Some(Box::pin(tokio::time::sleep(grace_dur)));
+                    }
+                }
+
+                _ = async {
+                    if let Some(ref mut s) = soft_grace_sleep {
+                        s.as_mut().await;
+                    }
+                }, if soft_grace_sleep.is_some() => {
+                    early_exit_reason = soft_grace_armed_by;
+                    set.abort_all();
+                    break;
+                }
+
+                _ = &mut deadline => {
+                    warn!("Providers hit 7s deadline for {}", content.cache_key());
+                    set.abort_all();
+                    break;
+                }
+            }
+        }
+
         info!(
-            "Providers for {}: mb={} dr={} 4kh={} ({}ms)",
+            "Providers for {}: streams={} subs={} soft_grace_exit={:?} ({}ms)",
             content.cache_key(),
-            mb_streams.len(),
-            dr_streams.len(),
-            hd_streams.len(),
+            streams.len(),
+            subs.len(),
+            early_exit_reason,
             t_all.elapsed().as_millis()
         );
-        let mut streams = mb_streams;
-        streams.extend(dr_streams);
-        streams.extend(hd_streams);
-        (streams, mb_subs)
+        (streams, subs)
     }
 
     pub fn trigger_next_episode_prewarm(self: &Arc<Self>, next: StremioContentId) {
@@ -318,8 +741,15 @@ impl ProviderHub {
             .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
             .unwrap_or_default();
 
+        let is_hls = stream.is_hls
+            || stream.format.eq_ignore_ascii_case("HLS")
+            || stream.format.eq_ignore_ascii_case("M3U8")
+            || stream.url.to_ascii_lowercase().contains(".m3u8");
+
         let mime_type = if stream.is_dash {
             "application/dash+xml".to_string()
+        } else if is_hls {
+            "application/vnd.apple.mpegurl".to_string()
         } else if stream.format.eq_ignore_ascii_case("MKV") || stream.url.to_ascii_lowercase().contains(".mkv") {
             "video/x-matroska".to_string()
         } else {
@@ -331,11 +761,13 @@ impl ProviderHub {
             upstream_url: stream.url.clone(),
             allowed_host,
             referer: stream.referer.clone(),
+            origin: stream.origin.clone(),
             user_agent: stream.user_agent.clone(),
             cookie: stream.cookie.clone(),
             mime_type,
             filename: stream.filename.clone(),
             is_dash: stream.is_dash,
+            is_hls,
             media_key: Some(content.imdb_id.clone()),
             season: content.season,
             episode: content.episode,
@@ -367,11 +799,13 @@ impl ProviderHub {
             upstream_url: sub.url.clone(),
             allowed_host,
             referer: sub.referer.clone(),
+            origin: sub.origin.clone(),
             user_agent: sub.user_agent.clone(),
             cookie: sub.cookie.clone(),
             mime_type,
             filename: None,
             is_dash: false,
+            is_hls: false,
             media_key: None,
             season: None,
             episode: None,
@@ -387,6 +821,100 @@ impl ProviderHub {
     }
 }
 
+fn unpack_pair(
+    label: &str,
+    imdb_id: &str,
+    res: Result<(Vec<ResolvedStream>, Vec<ResolvedSubtitle>)>,
+) -> (Vec<ResolvedStream>, Vec<ResolvedSubtitle>, Option<anyhow::Error>) {
+    match res {
+        Ok((s, subs)) => {
+            debug!("{label} resolved {} streams ({} subs) for {imdb_id}", s.len(), subs.len());
+            (s, subs, None)
+        }
+        Err(e) => {
+            debug!("{label} miss for {imdb_id}: {e}");
+            (Vec::new(), Vec::new(), Some(e))
+        }
+    }
+}
+
+fn unpack_streams(
+    label: &str,
+    imdb_id: &str,
+    res: Result<Vec<ResolvedStream>>,
+) -> (Vec<ResolvedStream>, Option<anyhow::Error>) {
+    match res {
+        Ok(s) => {
+            debug!("{label} resolved {} streams for {imdb_id}", s.len());
+            (s, None)
+        }
+        Err(e) => {
+            debug!("{label} miss for {imdb_id}: {e}");
+            (Vec::new(), Some(e))
+        }
+    }
+}
+
+fn is_catalog_miss(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    lower.contains("no moviebox candidate")
+        || lower.contains("no 4khdhub match")
+        || lower.contains("no dramachi match")
+        || lower.contains("no aniwatch candidate")
+        || lower.contains("no consumet zoro match")
+        || lower.contains("catalog miss")
+        || lower.contains("not found")
+        || lower.contains("no items")
+        || lower.contains("vconfig not found")
+        || lower.contains("iframe not found")
+        || lower.contains("missing catalog")
+}
+
+/// Zero-Egress Direct Link Safety Filter:
+/// Returns `true` only for open CDN HLS/MP4/MKV URLs that do not require `Referer`, `Origin`,
+/// or `Cookie` headers (and are not DASH `.mpd` manifests), so Stremio's native player can fetch
+/// them directly without proxying video bandwidth through our server.
+pub fn is_direct_link_safe(stream: &ResolvedStream, allow_insecure_test_upstream: bool) -> bool {
+    if stream.is_dash {
+        return false;
+    }
+    let has_referer = stream
+        .referer
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_origin = stream
+        .origin
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_cookie = stream
+        .cookie
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_referer || has_origin || has_cookie {
+        return false;
+    }
+    let scheme_ok = if allow_insecure_test_upstream {
+        Url::parse(&stream.url)
+            .map(|u| matches!(u.scheme(), "http" | "https"))
+            .unwrap_or(false)
+    } else {
+        crate::providers::fourkhdhub::validate_playback_url(&stream.url)
+    };
+    if !scheme_ok {
+        return false;
+    }
+    let fmt = stream.format.to_ascii_uppercase();
+    let lower_url = stream.url.to_ascii_lowercase();
+    stream.is_hls
+        || matches!(fmt.as_str(), "HLS" | "M3U8" | "MP4" | "MKV")
+        || lower_url.contains(".m3u8")
+        || lower_url.contains(".mp4")
+        || lower_url.contains(".mkv")
+}
+
 pub fn stable_target_id(prefix: &str, url: &str, cookie: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(prefix.as_bytes());
@@ -398,4 +926,69 @@ pub fn stable_target_id(prefix: &str, url: &str, cookie: Option<&str>) -> String
     }
     let hex_digest = hex::encode(hasher.finalize());
     format!("{prefix}_{}", &hex_digest[..24])
+}
+
+pub fn origin_from_url(raw: &str) -> Option<String> {
+    let u = Url::parse(raw).ok()?;
+    let scheme = u.scheme();
+    let host = u.host_str()?;
+    match u.port() {
+        Some(p) => Some(format!("{scheme}://{host}:{p}")),
+        None => Some(format!("{scheme}://{host}")),
+    }
+}
+
+pub fn extract_media_urls(text: &str) -> (Vec<String>, Vec<String>) {
+    static HLS_RE: OnceLock<Regex> = OnceLock::new();
+    static MP4_RE: OnceLock<Regex> = OnceLock::new();
+    let hls_re = HLS_RE.get_or_init(|| {
+        Regex::new(r#"(?i)https?:\\?/\\?/[^\s"'<>\\)]+\.m3u8(?:[^\s"'<>\\)]*)?"#).unwrap()
+    });
+    let mp4_re = MP4_RE.get_or_init(|| {
+        Regex::new(r#"(?i)https?:\\?/\\?/[^\s"'<>\\)]+\.mp4(?:[^\s"'<>\\)]*)?"#).unwrap()
+    });
+
+    let mut m3u8s = Vec::new();
+    let mut mp4s = Vec::new();
+    let mut seen = HashSet::new();
+
+    for m in hls_re.find_iter(text) {
+        let clean = m.as_str().replace(r"\/", "/").replace("&amp;", "&").trim().to_string();
+        if seen.insert(clean.clone()) {
+            m3u8s.push(clean);
+        }
+    }
+    for m in mp4_re.find_iter(text) {
+        let clean = m.as_str().replace(r"\/", "/").replace("&amp;", "&").trim().to_string();
+        if seen.insert(clean.clone()) {
+            mp4s.push(clean);
+        }
+    }
+    (m3u8s, mp4s)
+}
+
+/// Parse `#EXT-X-MEDIA:TYPE=AUDIO` attributes from an HLS master playlist into `(language, name)` pairs.
+pub fn parse_hls_audio_tracks(master_m3u8: &str) -> Vec<(String, String)> {
+    static ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ATTR_RE.get_or_init(|| Regex::new(r#"([A-Z0-9-]+)=("[^"]*"|[^,]*)"#).unwrap());
+    let mut tracks = Vec::new();
+    for line in master_m3u8.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("#EXT-X-MEDIA:") || !trimmed.to_ascii_uppercase().contains("TYPE=AUDIO") {
+            continue;
+        }
+        let mut lang = String::new();
+        let mut name = String::new();
+        for caps in re.captures_iter(trimmed) {
+            let k = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_ascii_uppercase();
+            let v = caps.get(2).map(|m| m.as_str().trim_matches('"')).unwrap_or("");
+            match k.as_str() {
+                "LANGUAGE" => lang = v.to_ascii_lowercase(),
+                "NAME" => name = v.to_string(),
+                _ => {}
+            }
+        }
+        tracks.push((lang, name));
+    }
+    tracks
 }

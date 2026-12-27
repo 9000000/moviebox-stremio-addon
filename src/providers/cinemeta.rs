@@ -68,6 +68,8 @@ struct CinemetaMetaPayload {
     name: Option<String>,
     release_info: Option<String>,
     year: Option<serde_json::Value>,
+    #[serde(alias = "moviedb_id")]
+    moviedb_id: Option<serde_json::Value>,
     videos: Option<Vec<CinemetaVideo>>,
 }
 
@@ -87,7 +89,10 @@ pub async fn resolve_imdb_meta(
     content: &StremioContentId,
 ) -> Result<CachedImdbMeta> {
     if let Some(hit) = cache.get_imdb_meta(&content.imdb_id, CINEMETA_CACHE_TTL_SECS) {
-        return Ok(hit);
+        let miss_key = format!("tmdb_miss:{}", content.imdb_id);
+        if hit.tmdb_id.is_some() || cache.get_kv(&miss_key).is_some() {
+            return Ok(hit);
+        }
     }
 
     let url = format!(
@@ -109,6 +114,7 @@ pub async fn resolve_imdb_meta(
         .ok_or_else(|| anyhow!("missing title in Cinemeta metadata"))?;
 
     let year = extract_year(meta.year.as_ref(), meta.release_info.as_deref());
+    let tmdb_id = extract_u64(meta.moviedb_id.as_ref());
     let mut episode_titles = HashMap::new();
     if let Some(videos) = meta.videos {
         for v in videos {
@@ -127,11 +133,79 @@ pub async fn resolve_imdb_meta(
         media_type: content.media_type.clone(),
         title,
         year,
+        tmdb_id,
+        anilist_id: None,
         episode_titles,
         updated_at: now_unix_secs(),
     };
     cache.put_imdb_meta(&cached);
+    if tmdb_id.is_none() {
+        cache.put_kv(&format!("tmdb_miss:{}", content.imdb_id), "1", 24 * 3600);
+    }
     Ok(cached)
+}
+
+pub async fn resolve_tmdb_id(
+    client: &reqwest::Client,
+    cache: &CacheStore,
+    meta: &CachedImdbMeta,
+    tmdb_api_key: Option<&str>,
+) -> Option<u64> {
+    if let Some(id) = meta.tmdb_id.filter(|&v| v > 0) {
+        return Some(id);
+    }
+    let cache_key = format!("tmdb_id:{}", meta.imdb_id);
+    if let Some(cached) = cache.get_kv(&cache_key) {
+        if let Ok(id) = cached.parse::<u64>() {
+            if id > 0 {
+                return Some(id);
+            }
+        }
+    }
+    let api_key = tmdb_api_key?.trim();
+    if api_key.is_empty() {
+        return None;
+    }
+    let url = format!(
+        "https://api.themoviedb.org/3/find/{}?api_key={}&external_source=imdb_id",
+        url::form_urlencoded::byte_serialize(meta.imdb_id.as_bytes()).collect::<String>(),
+        url::form_urlencoded::byte_serialize(api_key.as_bytes()).collect::<String>(),
+    );
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: serde_json::Value = resp.json().await.ok()?;
+    let arr_key = if meta.media_type == "series" {
+        "tv_results"
+    } else {
+        "movie_results"
+    };
+    let id = val
+        .get(arr_key)
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get("id"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            val.get("movie_results")
+                .or_else(|| val.get("tv_results"))
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("id"))
+                .and_then(|v| v.as_u64())
+        })?;
+    if id > 0 {
+        cache.put_kv(&cache_key, &id.to_string(), 30 * 24 * 3600);
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn extract_u64(val: Option<&serde_json::Value>) -> Option<u64> {
+    let v = val?;
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        .filter(|&n| n > 0)
 }
 
 fn extract_year(year_val: Option<&serde_json::Value>, release_info: Option<&str>) -> Option<u16> {

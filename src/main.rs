@@ -2,8 +2,10 @@ use anyhow::Result;
 use moviebox_stremio_addon::cache::CacheStore;
 use moviebox_stremio_addon::config::AppConfig;
 use moviebox_stremio_addon::host_pool::HostPool;
+use moviebox_stremio_addon::metrics::ProviderMetrics;
 use moviebox_stremio_addon::providers::ProviderHub;
 use moviebox_stremio_addon::proxy::ProxyManager;
+use moviebox_stremio_addon::remote_config::spawn_remote_config_refresher;
 use moviebox_stremio_addon::security::TokenSigner;
 use moviebox_stremio_addon::server::{build_router, AppState};
 use std::net::SocketAddr;
@@ -34,17 +36,27 @@ async fn main() -> Result<()> {
     let api_client = HostPool::build_api_client();
     let stream_client = HostPool::build_stream_client();
 
-    let hub = Arc::new(ProviderHub::new(
+    let metrics = Arc::new(ProviderMetrics::new(config.provider_cooldown_secs));
+    let hub = Arc::new(ProviderHub::new_with_metrics(
         Arc::clone(&config),
         Arc::clone(&cache),
         signer.clone(),
-        api_client,
+        api_client.clone(),
+        Arc::clone(&metrics),
     ));
-    let proxy = ProxyManager::new(
+    spawn_remote_config_refresher(
+        api_client.clone(),
+        config.remote_config_url.clone(),
+        Arc::clone(&hub),
+        config.allow_insecure_test_upstream,
+    );
+    let proxy = ProxyManager::new_with_clients(
         Arc::clone(&config),
         Arc::clone(&cache),
         signer,
         stream_client,
+        api_client,
+        metrics,
     );
 
     // Periodic expired SQLite / memory cache sweep
@@ -65,15 +77,23 @@ async fn main() -> Result<()> {
     });
 
     let app = build_router(state);
+    // Read PORT dynamically from env so PaaS reverse proxies (Render, Railway, Fly) route cleanly.
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(config.port);
     let bind_ip: std::net::IpAddr = config.bind_addr.parse()?;
-    let addr = SocketAddr::new(bind_ip, config.port);
+    let addr = SocketAddr::new(bind_ip, port);
     let listener = TcpListener::bind(addr).await?;
 
     info!(
-        "MovieBox Stremio Addon listening on http://{addr} (prefetch_workers={}, chunk_kb={}, ring_mb={}, hindi_only={})",
+        "MovieBox Stremio Addon listening on http://{addr} (prefetch_workers={}, chunk_kb={}, ring_mb={}, hls_max_segs={}, soft_grace_ms={}, cooldown_s={}, hindi_only={})",
         config.prefetch_workers,
         config.chunk_size_bytes / 1024,
         config.ring_buffer_bytes / (1024 * 1024),
+        config.hls_max_concurrent_segs,
+        config.soft_grace_ms,
+        config.provider_cooldown_secs,
         config.hindi_only,
     );
     if let Some(ref base) = config.public_base_url {

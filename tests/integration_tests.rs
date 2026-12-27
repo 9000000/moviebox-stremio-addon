@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
-use axum::response::Json;
+use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine};
@@ -8,6 +8,7 @@ use http_body_util::BodyExt;
 use moviebox_stremio_addon::cache::{CacheStore, ResolvedStream};
 use moviebox_stremio_addon::config::AppConfig;
 use moviebox_stremio_addon::host_pool::HostPool;
+use moviebox_stremio_addon::metrics::ProviderMetrics;
 use moviebox_stremio_addon::providers::dramachi::{
     extract_leading_season_number, extract_season_rips, parse_episode_number, parse_stream_url,
     thumb_url,
@@ -52,17 +53,21 @@ fn build_test_app(secret: &str, mut cfg_mut: impl FnMut(&mut AppConfig)) -> (Rou
     let signer = TokenSigner::new(&config.secret_key, config.stream_signing_secret.as_deref());
     let api_client = HostPool::build_api_client();
     let stream_client = HostPool::build_stream_client();
-    let hub = Arc::new(ProviderHub::new(
+    let metrics = Arc::new(ProviderMetrics::new(config.provider_cooldown_secs));
+    let hub = Arc::new(ProviderHub::new_with_metrics(
         Arc::clone(&config),
         Arc::clone(&cache),
         signer.clone(),
-        api_client,
+        api_client.clone(),
+        Arc::clone(&metrics),
     ));
-    let proxy = ProxyManager::new(
+    let proxy = ProxyManager::new_with_clients(
         Arc::clone(&config),
         Arc::clone(&cache),
         signer,
         stream_client,
+        api_client,
+        metrics,
     );
     let state = Arc::new(AppState {
         config,
@@ -204,76 +209,88 @@ fn test_dramachi_4khdhub_and_ssrf_guard() {
 }
 
 #[test]
-fn test_hindi_dub_and_webos_codec_ranking() {
-    let pref = vec!["hindi".to_string(), "en".to_string()];
-    let s_eng_4k_av1 = ResolvedStream {
-        provider: "4KHDHub".to_string(),
-        url: "https://cdn.example.com/4k_av1.mkv".to_string(),
-        format: "MKV".to_string(),
-        codec: "AV1".to_string(),
-        audio_codec: "DTS".to_string(),
-        audio_language: "English".to_string(),
-        is_hindi: false,
-        is_dual_audio: false,
-        height: 2160,
-        file_size: Some(8_000_000_000),
-        filename: None,
-        referer: None,
-        user_agent: None,
-        cookie: None,
-        resource_id: None,
-        is_dash: false,
-        cdn_rank: 90,
-        known_size: None,
-    };
-    let s_hindi_1080_h264 = ResolvedStream {
-        provider: "MovieBox".to_string(),
-        url: "https://cdn.example.com/hindi_1080.mp4".to_string(),
-        format: "MP4".to_string(),
-        codec: "H.264".to_string(),
-        audio_codec: "AAC".to_string(),
-        audio_language: "Hindi".to_string(),
-        is_hindi: true,
-        is_dual_audio: false,
-        height: 1080,
-        file_size: Some(2_100_000_000),
-        filename: None,
-        referer: None,
-        user_agent: None,
-        cookie: None,
-        resource_id: None,
-        is_dash: false,
-        cdn_rank: 95,
-        known_size: None,
-    };
-    let s_dual_hindi_1080 = ResolvedStream {
-        is_dual_audio: true,
-        audio_language: "Hindi + Dual-Audio".to_string(),
-        ..s_hindi_1080_h264.clone()
+fn test_global_english_first_ranking_and_subtitle_sorting() {
+    use moviebox_stremio_addon::providers::ranking::{
+        classify_audio_tier, sort_subtitles_english_first, AudioTier, StremioSubtitle,
     };
 
-    assert!(
-        score_stream_for_webos(&s_dual_hindi_1080, &pref)
-            > score_stream_for_webos(&s_hindi_1080_h264, &pref)
+    let pref = vec!["en".to_string(), "original".to_string()];
+    let mk = |provider: &str, audio_language: &str, is_hindi: bool, is_dual: bool, height: u32, codec: &str| {
+        ResolvedStream {
+            provider: provider.to_string(),
+            url: format!("https://cdn.example.com/{provider}_{audio_language}.mp4"),
+            format: "MP4".to_string(),
+            codec: codec.to_string(),
+            audio_codec: "AAC".to_string(),
+            audio_language: audio_language.to_string(),
+            is_hindi,
+            is_dual_audio: is_dual,
+            height,
+            file_size: Some(1_500_000_000),
+            filename: None,
+            referer: None,
+            origin: None,
+            user_agent: None,
+            cookie: None,
+            resource_id: None,
+            is_dash: false,
+            is_hls: false,
+            cdn_rank: 95,
+            known_size: None,
+        }
+    };
+
+    let s_en = mk("MovieBox", "English", false, false, 1080, "H.264");
+    let s_dual_en = mk("Kari-MovySX", "English + Hindi Dual Audio", true, true, 1080, "H.264");
+    let s_ja = mk("Dramachi", "Japanese", false, false, 1080, "H.264");
+    let s_unknown = mk("OllyEmbed", "Unknown", false, false, 1080, "H.264");
+    let s_hindi_only = mk("MovieBox", "Hindi", true, false, 2160, "H.264");
+    let s_tamil_only = mk("MovieBox", "Tamil", false, false, 2160, "H.264");
+
+    assert_eq!(classify_audio_tier(&s_en), AudioTier::English);
+    assert_eq!(classify_audio_tier(&s_dual_en), AudioTier::English);
+    assert_eq!(classify_audio_tier(&s_ja), AudioTier::Original);
+    assert_eq!(classify_audio_tier(&s_unknown), AudioTier::Unknown);
+    assert_eq!(classify_audio_tier(&s_hindi_only), AudioTier::BannedRegional);
+    assert_eq!(classify_audio_tier(&s_tamil_only), AudioTier::BannedRegional);
+
+    let sc_dual_en = score_stream_for_webos(&s_dual_en, &pref);
+    let sc_en = score_stream_for_webos(&s_en, &pref);
+    let sc_ja = score_stream_for_webos(&s_ja, &pref);
+    let sc_unk = score_stream_for_webos(&s_unknown, &pref);
+    let sc_hi = score_stream_for_webos(&s_hindi_only, &pref);
+
+    assert!(sc_dual_en > sc_en);
+    assert!(sc_en > sc_ja);
+    assert!(sc_ja > sc_unk);
+    assert!(sc_unk > sc_hi);
+
+    let ranked = rank_streams(
+        vec![s_hindi_only.clone(), s_unknown.clone(), s_ja.clone(), s_en.clone(), s_dual_en.clone()],
+        &pref,
     );
-    assert!(
-        score_stream_for_webos(&s_hindi_1080_h264, &pref)
-            > score_stream_for_webos(&s_eng_4k_av1, &pref)
-    );
+    assert_eq!(classify_audio_tier(&ranked[0]), AudioTier::English);
+    assert_eq!(classify_audio_tier(&ranked[1]), AudioTier::English);
+    assert_eq!(classify_audio_tier(&ranked[2]), AudioTier::Original);
+    assert_eq!(classify_audio_tier(&ranked[3]), AudioTier::Unknown);
+    assert_eq!(classify_audio_tier(&ranked[4]), AudioTier::BannedRegional);
 
-    let ranked = rank_streams(vec![s_eng_4k_av1.clone(), s_hindi_1080_h264.clone(), s_dual_hindi_1080], &pref);
-    assert!(ranked[0].is_dual_audio && ranked[0].is_hindi);
-    assert!(ranked[1].is_hindi);
-    assert_eq!(ranked[2].codec, "AV1");
+    // Global mode strips banned regional-only streams when English/Original exist
+    let filtered = filter_preferred_hindi_streams(ranked, false);
+    assert_eq!(filtered.len(), 4);
+    assert!(filtered.iter().all(|s| classify_audio_tier(s) != AudioTier::BannedRegional));
 
-    // Hindi-only filters out non-Hindi streams when Hindi is present
-    let filtered = filter_preferred_hindi_streams(ranked.clone(), true);
-    assert_eq!(filtered.len(), 2);
-    assert!(filtered.iter().all(|s| s.is_hindi));
+    // When only regional exists, fallback gracefully so playback still works
+    assert_eq!(filter_preferred_hindi_streams(vec![s_hindi_only], false).len(), 1);
 
-    // When no Hindi stream exists, Hindi-only falls back gracefully so English/Original titles still play
-    let fallback = filter_preferred_hindi_streams(vec![s_eng_4k_av1], true);
-    assert_eq!(fallback.len(), 1);
+    // Global subtitles keep all languages but push English to index 0
+    let sorted_subs = sort_subtitles_english_first(vec![
+        StremioSubtitle { id: "1".into(), url: "https://x/es.vtt".into(), lang: "es".into() },
+        StremioSubtitle { id: "2".into(), url: "https://x/fr.vtt".into(), lang: "fr".into() },
+        StremioSubtitle { id: "3".into(), url: "https://x/en.vtt".into(), lang: "eng".into() },
+    ]);
+    assert_eq!(sorted_subs.len(), 3);
+    assert_eq!(sorted_subs[0].lang, "eng");
 }
 
 #[test]
@@ -463,14 +480,19 @@ async fn test_stremio_manifest_auth_caching_prewarm_and_cors() {
         r_man.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
         Some("*")
     );
+    assert_eq!(
+        r_man.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-store, must-revalidate")
+    );
     let man_body = r_man.into_body().collect().await.unwrap().to_bytes();
     let man_json: Value = serde_json::from_slice(&man_body).unwrap();
     assert_eq!(man_json["id"], "org.personal.moviebox.stremio");
+    assert!(man_json["description"].as_str().unwrap().contains("Netflix Auto-Failover (bingeGroup)"));
     assert_eq!(man_json["resources"], serde_json::json!(["stream", "subtitles"]));
     assert_eq!(man_json["types"], serde_json::json!(["movie", "series"]));
     assert_eq!(man_json["idPrefixes"], serde_json::json!(["tt"]));
 
-    // 3. Stream lookup resolves Hindi dub #1 and emits signed /play/{token} URLs
+    // 3. Stream lookup resolves Original (720p) over banned regional-only Hindi and emits signed /play/{token} URLs
     let r_stream = router
         .clone()
         .oneshot(
@@ -482,17 +504,24 @@ async fn test_stremio_manifest_auth_caching_prewarm_and_cors() {
         .await
         .unwrap();
     assert_eq!(r_stream.status(), StatusCode::OK);
+    assert_eq!(
+        r_stream.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("public, max-age=120")
+    );
     let stream_bytes = r_stream.into_body().collect().await.unwrap().to_bytes();
     let stream_json: Value = serde_json::from_slice(&stream_bytes).unwrap();
     let streams = stream_json["streams"].as_array().unwrap();
-    assert_eq!(streams.len(), 2);
-    assert!(streams[0]["name"].as_str().unwrap().contains("Hindi"));
+    assert_eq!(streams.len(), 1);
+    assert!(streams[0]["name"].as_str().unwrap().contains("Original"));
     assert!(streams[0]["description"].is_string());
     assert!(!streams[0].as_object().unwrap().contains_key("title"));
     assert!(streams[0]["url"].as_str().unwrap().contains("/play/"));
     assert!(!streams[0]["url"].as_str().unwrap().contains("cdn.example.com"));
-    assert!(streams[0]["behaviorHints"]["bingeGroup"].is_string());
-    assert_eq!(streams[0]["behaviorHints"]["videoSize"], 1_500_000_000u64);
+    assert_eq!(
+        streams[0]["behaviorHints"]["bingeGroup"],
+        "moviebox-addon|series|tt9999999|1|1"
+    );
+    assert_eq!(streams[0]["behaviorHints"]["videoSize"], 800_000_000u64);
 
     // 4. Subtitles endpoint returns signed /sub/{token}
     let r_sub = router
@@ -533,7 +562,7 @@ async fn test_stremio_manifest_auth_caching_prewarm_and_cors() {
     assert_eq!(r_cached_e2.status(), StatusCode::OK);
     let e2_body = r_cached_e2.into_body().collect().await.unwrap().to_bytes();
     let e2_json: Value = serde_json::from_slice(&e2_body).unwrap();
-    assert_eq!(e2_json["streams"].as_array().unwrap().len(), 2);
+    assert_eq!(e2_json["streams"].as_array().unwrap().len(), 1);
     assert!(e2_json["streams"][0]["name"].as_str().unwrap().contains("⚡"));
     assert_eq!(
         cinemeta_hits.load(Ordering::SeqCst) + mb_hits.load(Ordering::SeqCst),
@@ -666,11 +695,13 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
         upstream_url: format!("http://{upstream_addr}/video/test.mp4"),
         allowed_host: upstream_addr.ip().to_string(),
         referer: Some("https://sportslive.wine".to_string()),
+        origin: None,
         user_agent: Some("TestAgent/1.0".to_string()),
         cookie: Some("cf_sig=ok".to_string()),
         mime_type: "video/mp4".to_string(),
         filename: Some("test.mp4".to_string()),
         is_dash: false,
+        is_hls: false,
         media_key: None,
         season: None,
         episode: None,
@@ -814,11 +845,13 @@ async fn test_range_proxy_206_stitching_seek_recovery_and_token_security() {
         upstream_url: format!("http://{upstream_addr}/dash/index.mpd"),
         allowed_host: upstream_addr.ip().to_string(),
         referer: Some("https://sportslive.wine".to_string()),
+        origin: None,
         user_agent: Some("TestAgent/1.0".to_string()),
         cookie: Some("cf_sig=ok".to_string()),
         mime_type: "application/dash+xml".to_string(),
         filename: None,
         is_dash: true,
+        is_hls: false,
         media_key: None,
         season: None,
         episode: None,
@@ -947,11 +980,13 @@ async fn test_hedged_host_pool_failover_and_idle_reap() {
         upstream_url: format!("http://{addr}/clip.mp4"),
         allowed_host: addr.ip().to_string(),
         referer: None,
+        origin: None,
         user_agent: None,
         cookie: None,
         mime_type: "video/mp4".to_string(),
         filename: None,
         is_dash: false,
+        is_hls: false,
         media_key: None,
         season: None,
         episode: None,
@@ -1047,11 +1082,13 @@ async fn test_zero_rtt_known_size_and_concurrent_probe_coalescing() {
         upstream_url: format!("http://{addr}/media.mkv"),
         allowed_host: addr.ip().to_string(),
         referer: None,
+        origin: None,
         user_agent: None,
         cookie: None,
         mime_type: "video/x-matroska".to_string(),
         filename: Some("ep.mkv".to_string()),
         is_dash: false,
+        is_hls: false,
         media_key: None,
         season: None,
         episode: None,
@@ -1092,6 +1129,1000 @@ async fn test_zero_rtt_known_size_and_concurrent_probe_coalescing() {
     assert_eq!(head_hits.load(Ordering::SeqCst), 0);
     assert_eq!(state.proxy.active_session_count(), 1);
     assert!(range_hits.load(Ordering::SeqCst) >= 1);
+
+    srv.abort();
+    drop(state);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
+async fn test_global_parsers_cipher_and_worker_scaling() {
+    use moviebox_stremio_addon::providers::kari_upstream::{
+        decrypt_movysx_payload, detect_global_hls_language, encrypt_movysx_payload, vidgold_dub_key,
+    };
+    use moviebox_stremio_addon::providers::ollyembed::{extract_iframe_urls, extract_player_streams};
+
+    // 1. Standard JWPlayer / Video.js extraction (no heavy JS unpacker)
+    let jw_html = r#"<script>jwplayer("vplayer").setup({file:"https://cdn.example/h/master.m3u8"});</script>"#;
+    let streams = extract_player_streams(jw_html, "https://ollyembed.pages.dev/movie/27205");
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0].0, "https://cdn.example/h/master.m3u8");
+    assert!(streams[0].1);
+
+    let videojs_html = r#"<video><source src="https://cdn.example/clip.mp4" type="video/mp4"></video>"#;
+    let v_streams = extract_player_streams(videojs_html, "https://ollyembed.pages.dev/movie/27205");
+    assert_eq!(v_streams, vec![("https://cdn.example/clip.mp4".to_string(), false)]);
+
+    // Template/placeholder URLs scraped from JS (like img.rousav.tech/media/{id}/index.m3u8?api_key=...) must be rejected!
+    let template_html = r#"<script>const a="https://img.rousav.tech/media/{id}/index.m3u8?api_key=...";const b="https://img.rousav.tech/media/%7Bid%7D/index.m3u8?api_key=...";const c="https://cdn.example/${vid}/master.m3u8";</script>"#;
+    assert!(extract_player_streams(template_html, "https://vidout.pages.dev/tv/46298/S1/E1").is_empty());
+
+    let iframes = extract_iframe_urls(
+        r#"<iframe src="https://nxsha.space/embed/movie/27205"></iframe><iframe src="https://www.googletagmanager.com/ns.html"></iframe>"#,
+        "https://ollyembed.pages.dev/movie/27205",
+    );
+    assert_eq!(iframes, vec!["https://nxsha.space/embed/movie/27205"]);
+
+    // 2. Kari movysx mvm1 stream cipher round-trip & global HLS language detection (en / ja / es)
+    let sample_json = r#"{"sources":[{"url":"https://cdn.movy.sx/master.m3u8","quality":"en"}],"subtitles":[]}"#;
+    let enc = encrypt_movysx_payload(sample_json, "59944993.testseed", 27205);
+    let dec = decrypt_movysx_payload(&enc, "59944993.testseed", 27205).unwrap();
+    assert_eq!(dec, sample_json);
+    assert!(decrypt_movysx_payload(&enc, "wrong.seed", 27205).is_err());
+
+    let hls_en = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",LANGUAGE=\"ja\",NAME=\"Japanese\",URI=\"ja.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",LANGUAGE=\"en\",NAME=\"English\",URI=\"en.m3u8\"\n";
+    assert_eq!(detect_global_hls_language(hls_en), Some(("English", true)));
+    let hls_ja = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",LANGUAGE=\"ja\",NAME=\"Japanese\",URI=\"ja.m3u8\"\n";
+    assert_eq!(detect_global_hls_language(hls_ja), Some(("Japanese", false)));
+    assert_eq!(vidgold_dub_key("movie", 27205, 1, 1), "bW92aWU6MjcyMDU6Og");
+    assert_eq!(vidgold_dub_key("tv", 1429, 1, 5), "dHY6MTQyOToxOjU");
+
+    // 3. Adaptive 12-worker ring buffer scaling for fast global Cloudflare/CDN hosts
+    let db_path = test_db_path("workers");
+    let mut cfg = AppConfig::for_test("worker_scale_test_secret_123", db_path.clone());
+    cfg.chunk_size_bytes = 1024 * 1024;
+    cfg.prefetch_workers = 8;
+    let cache = Arc::new(CacheStore::open(&cfg.sqlite_path).unwrap());
+    let signer = TokenSigner::new(&cfg.secret_key, None);
+    let proxy = ProxyManager::new(Arc::new(cfg), cache, signer, HostPool::build_stream_client());
+
+    assert_eq!(proxy.host_tuning_workers_for_host("pub-123.r2.dev", 50_000_000), 12);
+    assert_eq!(proxy.host_tuning_workers_for_host("cdn.cloudflare.example", 20_000_000), 12);
+    assert_eq!(proxy.host_tuning_workers_for_host("generic-cdn.example", 300_000_000), 12);
+    assert_eq!(proxy.host_tuning_workers_for_host("pixeldrain.dev", 50_000_000), 4);
+    assert_eq!(proxy.host_tuning_workers_for_host("hub.workers.dev", 50_000_000), 7);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
+async fn test_early_exit_ram_bypass_and_hls_origin_referer_proxy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_base = format!("http://{mock_addr}");
+
+    let mock_app = Router::new()
+        .route(
+            "/meta/movie/tt1375666.json",
+            get(|| async {
+                Json(serde_json::json!({
+                    "meta": {
+                        "name": "Inception",
+                        "releaseInfo": "2010",
+                        "moviedb_id": 27205
+                    }
+                }))
+            }),
+        )
+        // Slow legacy scraper (sleeps 5s) must be aborted by biased early-exit!
+        .route(
+            "/",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Json(serde_json::json!([]))
+            }),
+        )
+        // Fast Tier-1 global OllyEmbed endpoint returns 1080p English HLS immediately
+        .route(
+            "/movie/27205",
+            get({
+                let mb = mock_base.clone();
+                move || {
+                    let mb = mb.clone();
+                    async move {
+                        axum::response::Html(format!(
+                            r#"<script>jwplayer("p").setup({{file:"{mb}/hls/master.m3u8"}});</script>"#
+                        ))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/seed",
+            get(|| async {
+                Json(serde_json::json!({ "seed": "seed_test_1", "ttlMs": 30000 }))
+            }),
+        )
+        .route(
+            "/miami/sources",
+            get({
+                let mb = mock_base.clone();
+                move |headers: HeaderMap| {
+                    let mb = mb.clone();
+                    async move {
+                        assert_eq!(headers.get("origin").and_then(|v| v.to_str().ok()), Some("https://www.movy.sx"));
+                        assert_eq!(headers.get("referer").and_then(|v| v.to_str().ok()), Some("https://www.movy.sx/"));
+                        let body = serde_json::json!({
+                            "sources": [{ "url": format!("{mb}/hls/master.m3u8"), "quality": "en" }],
+                            "subtitles": []
+                        })
+                        .to_string();
+                        moviebox_stremio_addon::providers::kari_upstream::encrypt_movysx_payload(
+                            &body,
+                            "seed_test_1",
+                            27205,
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/hls/master.m3u8",
+            get(|headers: HeaderMap| async move {
+                let ref_ok = headers
+                    .get(header::REFERER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.starts_with("http"))
+                    .unwrap_or(false);
+                let orig_ok = headers
+                    .get(header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.starts_with("http"))
+                    .unwrap_or(false);
+                if !ref_ok || !orig_ok {
+                    return (StatusCode::FORBIDDEN, "Missing Referer or Origin".to_string()).into_response();
+                }
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                    .body(Body::from("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",LANGUAGE=\"en\",NAME=\"English\",URI=\"audio_en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\nseg_0.ts\n"))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/hls/seg_0.ts",
+            get(|headers: HeaderMap| async move {
+                let orig = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("");
+                let refh = headers.get(header::REFERER).and_then(|v| v.to_str().ok()).unwrap_or("");
+                if orig.is_empty() || refh.is_empty() {
+                    return (StatusCode::FORBIDDEN, Body::empty()).into_response();
+                }
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "video/mp2t")
+                    .body(Body::from(b"TS_SEGMENT_BYTES".as_slice()))
+                    .unwrap()
+            }),
+        );
+
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let secret = "hls_origin_proxy_test_secret_12345";
+    let (router, state, db_path) = build_test_app(secret, |cfg| {
+        cfg.cinemeta_base_url = mock_base.clone();
+        cfg.moviebox_hosts = vec![mock_base.clone()];
+        cfg.dramachi_url = mock_base.clone();
+        cfg.enable_dramachi = true; // 5s slow mock — proves early-exit aborts it!
+        cfg.enable_fourkhdhub = false;
+        cfg.enable_ollyembed = true;
+        cfg.ollyembed_url = mock_base.clone();
+        cfg.enable_kari_upstream = true;
+        cfg.movysx_api_base = mock_base.clone();
+        cfg.vidgold_api_base = mock_base.clone();
+        cfg.prewarm_top_stream = true;
+    });
+
+    // 1. Early-exit finishes well under 1.5s despite slow 5s Dramachi mock
+    let t0 = std::time::Instant::now();
+    let r = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{secret}/stream/movie/tt1375666.json"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(elapsed < Duration::from_millis(600), "expected aggressive <800ms early-exit to abort immediately, got {elapsed:?}");
+
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    let streams = json["streams"].as_array().unwrap();
+    assert!(!streams.is_empty());
+    assert!(streams[0]["name"].as_str().unwrap().contains("English"));
+    assert_eq!(
+        streams[0]["behaviorHints"]["bingeGroup"],
+        "moviebox-addon|movie|tt1375666"
+    );
+    let play_url = streams[0]["url"].as_str().unwrap();
+    let play_path = play_url.split("7000").nth(1).unwrap();
+
+    // 2. Verify DashMap 15-min RAM cache bypass serves strictly from RAM even after deleting SQLite rows!
+    assert!(state.cache.get_streams("tt1375666").is_some());
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let _ = conn.execute("DELETE FROM stream_cache", []);
+    }
+    assert!(state.cache.get_streams("tt1375666").is_some());
+
+    // 3. /play/{token} rewrites master .m3u8 with Origin+Referer forwarded and returns /hls/{token} links
+    let r_m3u8 = router
+        .clone()
+        .oneshot(Request::builder().uri(play_path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_m3u8.status(), StatusCode::OK);
+    let m3u8_text = String::from_utf8(r_m3u8.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(m3u8_text.contains("/hls/"));
+    assert!(!m3u8_text.contains("seg_0.ts"));
+
+    let seg_line = m3u8_text.lines().find(|l| !l.starts_with('#') && l.contains("/hls/")).unwrap();
+    let seg_path = seg_line.split("7000").nth(1).unwrap();
+    let r_seg = router
+        .clone()
+        .oneshot(Request::builder().uri(seg_path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_seg.status(), StatusCode::OK);
+    assert_eq!(r_seg.into_body().collect().await.unwrap().to_bytes().as_ref(), b"TS_SEGMENT_BYTES");
+
+    srv.abort();
+    drop(state);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
+async fn test_phase1_phase3_zero_copy_hls_ephemeral_ram_and_metrics() {
+    let playlist_hits = Arc::new(AtomicUsize::new(0));
+    let pl_hits_c = Arc::clone(&playlist_hits);
+    let seg_bytes: Arc<Vec<u8>> = Arc::new(b"0123456789ABCDEFGHIJ".to_vec());
+    let seg_c = Arc::clone(&seg_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let mock_base = format!("http://{upstream_addr}");
+
+    let mock_app = Router::new()
+        .route(
+            "/hls/master.m3u8",
+            get(move || {
+                let c = Arc::clone(&pl_hits_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                        .body(Body::from("#EXTM3U\n#EXTINF:6.0,\nchunk_0.ts\n"))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/hls/chunk_0.ts",
+            get(move |headers: HeaderMap| {
+                let data = Arc::clone(&seg_c);
+                async move {
+                    let rh = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+                    if let Ok(Some((s, e))) = parse_http_range(rh, data.len() as u64) {
+                        let slice = data[s as usize..=e as usize].to_vec();
+                        axum::response::Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_TYPE, "video/mp2t")
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{}", data.len()))
+                            .header(header::CONTENT_LENGTH, slice.len().to_string())
+                            .body(Body::from(slice))
+                            .unwrap()
+                    } else {
+                        axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "video/mp2t")
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, data.len().to_string())
+                            .body(Body::from(data.to_vec()))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let secret = "phase1_phase3_metrics_secret_12345";
+    let (router, state, db_path) = build_test_app(secret, |cfg| {
+        cfg.hls_max_concurrent_segs = 3;
+        cfg.soft_grace_ms = 800;
+        cfg.provider_cooldown_secs = 60;
+    });
+
+    // Register master playlist target
+    let master_id = "play_hls_master_p1";
+    state.cache.register_target(moviebox_stremio_addon::cache::RegisteredTarget {
+        id: master_id.to_string(),
+        upstream_url: format!("{mock_base}/hls/master.m3u8"),
+        allowed_host: upstream_addr.ip().to_string(),
+        referer: Some(format!("{mock_base}/")),
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        mime_type: "application/vnd.apple.mpegurl".to_string(),
+        filename: None,
+        is_dash: false,
+        is_hls: true,
+        media_key: None,
+        season: None,
+        episode: None,
+        expires_at: now_unix_secs() + 600,
+        known_size: None,
+    });
+    let tok = state.hub.signer.sign(TokenKind::Play, master_id, 600);
+
+    // 1. Concurrent playlist fetches coalesce into a single upstream request
+    let (p1, p2, p3) = tokio::join!(
+        router.clone().oneshot(Request::builder().uri(format!("/play/{tok}")).body(Body::empty()).unwrap()),
+        router.clone().oneshot(Request::builder().uri(format!("/play/{tok}")).body(Body::empty()).unwrap()),
+        router.clone().oneshot(Request::builder().uri(format!("/play/{tok}")).body(Body::empty()).unwrap()),
+    );
+    assert_eq!(playlist_hits.load(Ordering::SeqCst), 1, "concurrent playlist fetches must coalesce");
+    let m3u8_text = String::from_utf8(p1.unwrap().into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let _ = (p2.unwrap(), p3.unwrap());
+
+    // 2. Zero-copy /hls/{token} passes Range & Content-Range through cleanly
+    let seg_line = m3u8_text.lines().find(|l| !l.starts_with('#') && l.contains("/hls/")).unwrap();
+    let seg_path = seg_line.split("7000").nth(1).unwrap();
+    let r_partial = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(seg_path)
+                .header(header::RANGE, "bytes=5-14")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        r_partial.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+        Some("bytes 5-14/20")
+    );
+    assert_eq!(
+        r_partial.headers().get(header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    let partial_bytes = r_partial.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(partial_bytes.as_ref(), &seg_bytes[5..=14]);
+    // Concurrency guard permit must be returned after stream finishes
+    assert_eq!(state.proxy.hls_available_permits(), 3);
+
+    // 3. Ephemeral HLS segment targets must NEVER be written to SQLite registered_targets
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let hls_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM registered_targets WHERE id LIKE 'hls_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hls_rows, 0, "ephemeral HLS segment targets must remain RAM-only");
+        let play_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM registered_targets WHERE id = ?1",
+                [master_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(play_rows, 1, "top-level /play/ target should persist via spawn_blocking");
+    }
+
+    // 4. Circuit breaker + /health telemetry verification
+    state.hub.metrics.record_provider_outcome("mb", 120, 2, None, false, false);
+    state.hub.metrics.record_provider_outcome("mb", 280, 0, Some(502), false, false);
+    assert!(!state.hub.metrics.is_provider_cooling("mb"), "1 failure should not trip breaker");
+    state.hub.metrics.record_provider_outcome("mb", 350, 0, Some(502), false, false);
+    assert!(state.hub.metrics.is_provider_cooling("mb"), "2 consecutive 5xx must open 60s cooldown");
+    // 403/401/429 trips immediately
+    state.hub.metrics.record_provider_outcome("videasy", 90, 0, Some(401), false, false);
+    assert!(state.hub.metrics.is_provider_cooling("videasy"));
+
+    let r_health = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{secret}/health"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_health.status(), StatusCode::OK);
+    let h_json: Value = serde_json::from_slice(&r_health.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(h_json["hlsMaxConcurrentSegs"], 3);
+    assert_eq!(h_json["hlsAvailablePermits"], 3);
+    assert_eq!(h_json["softGraceMs"], 800);
+    assert_eq!(h_json["providerCooldownSecs"], 60);
+    assert_eq!(h_json["providers"]["mb"]["errorCounts"]["http502"], 2);
+    assert_eq!(h_json["providers"]["mb"]["cooling"], true);
+    assert!(h_json["providers"]["mb"]["hitRate"].as_f64().unwrap() > 0.3);
+    assert!(h_json["providers"]["mb"]["p95LatencyMs"].as_u64().unwrap() >= 280);
+    assert_eq!(h_json["fourkhdhubHosts"].as_array().unwrap().len(), 2);
+    assert!(h_json["consumetHosts"].is_array());
+
+    srv.abort();
+    drop(state);
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
+async fn test_phase2_new_provider_parsers_and_consumet() {
+    use moviebox_stremio_addon::cache::CachedImdbMeta;
+    use moviebox_stremio_addon::config::DEFAULT_FOURKHDHUB_HOSTS;
+    use moviebox_stremio_addon::providers::catflix::parse_hls_variants;
+    use moviebox_stremio_addon::providers::consumet::ConsumetClient;
+    use moviebox_stremio_addon::providers::embed_su::{
+        decode_embed_su_hash, extract_cloudnestra_m3u8, extract_cloudnestra_rcp_url,
+        extract_embed_su_api_hash, extract_prorcp_path, is_turnstile_challenge,
+    };
+    use moviebox_stremio_addon::providers::miruro::{
+        is_dead_host, parse_redirect_slug, parse_search_items, parse_watch_tracks,
+    };
+    use moviebox_stremio_addon::providers::ranking::build_binge_group;
+    use moviebox_stremio_addon::providers::vidora::{
+        contains_placeholder_marker, first_hls_variant, is_hls_lol_host,
+        is_placeholder_media_playlist, is_suspicious_m3u8,
+    };
+    use std::collections::HashMap;
+
+    // 1. Default 4KHDHub HostPool drops dead .one and keeps .dad / .fans
+    assert!(DEFAULT_FOURKHDHUB_HOSTS.contains(&"https://4khdhub.dad"));
+    assert!(DEFAULT_FOURKHDHUB_HOSTS.contains(&"https://4khdhub.fans"));
+    assert!(DEFAULT_FOURKHDHUB_HOSTS.iter().all(|h| !h.contains(".one")));
+
+    // 2. MovieBox canonical string updated to application/json;charset=UTF-8
+    let ts = 1_734_000_000_123u64;
+    let body = r#"{"keyword":"Test"}"#;
+    let signed = sign_request("POST", "/wefeed-mobile-bff/subject-api/search/v2?host=apig.inmoviebox.com", Some(body), ts, 1, "00000000000000000000000000000000", "11111111-2222-3333-4444-555555555555");
+    let key = [
+        0xef, 0xa8, 0x91, 0x97, 0x4e, 0xec, 0xd3, 0x14, 0x8d, 0xf6, 0x3a, 0xa6, 0x11, 0x60, 0x2d,
+        0xef, 0xd1, 0x01, 0x25, 0x9b, 0xa5, 0x21, 0x02, 0x2c, 0x57, 0xae, 0x05, 0x66, 0xbd, 0x8e,
+    ];
+    let canon = format!(
+        "POST\napplication/json\napplication/json;charset=UTF-8\n{}\n{ts}\n{}\n/wefeed-mobile-bff/subject-api/search/v2?host=apig.inmoviebox.com",
+        body.len(),
+        md5_hex(body.as_bytes())
+    );
+    let expected_sig = format!("{ts}|2|{}", B64_STD.encode(hmac_md5_bytes(&key, canon.as_bytes())));
+    assert_eq!(signed.x_tr_signature, expected_sig);
+
+    // 3. Stremio bingeGroup format
+    assert_eq!(build_binge_group("movie", "tt1375666", None, None), "moviebox-addon|movie|tt1375666");
+    assert_eq!(build_binge_group("series", "tt0944947", Some(1), Some(2)), "moviebox-addon|series|tt0944947|1|2");
+
+    // 4. Embed.su vConfig double-base64 reverse hash + VidSrc cloudnestra extraction + Turnstile detection
+    let server_b64 = B64_STD.encode(b"myhash42.server1");
+    let mid = server_b64.len() / 2;
+    let p1: String = server_b64[..mid].chars().rev().collect();
+    let p2: String = server_b64[mid..].chars().rev().collect();
+    let compound = format!("{}.{}", B64_STD.encode(p1.as_bytes()), B64_STD.encode(p2.as_bytes()));
+    assert_eq!(decode_embed_su_hash(&compound).as_deref(), Some("myhash42"));
+    let vcfg_b64 = B64_STD.encode(format!(r#"{{"hash":"{compound}"}}"#).as_bytes());
+    let embed_html = format!(r#"<script>window.vConfig = JSON.parse(atob('{vcfg_b64}'));</script>"#);
+    assert_eq!(extract_embed_su_api_hash(&embed_html).as_deref(), Some("myhash42"));
+    assert_eq!(
+        extract_cloudnestra_rcp_url(r#"<iframe src="//cloudnestra.com/rcp/abc123"></iframe>"#).as_deref(),
+        Some("https://cloudnestra.com/rcp/abc123")
+    );
+    assert_eq!(
+        extract_prorcp_path(r#"src: '/prorcp/xyz789'"#).as_deref(),
+        Some("/prorcp/xyz789")
+    );
+    assert_eq!(
+        extract_cloudnestra_m3u8(r#"file: "https://{v1}/pl/master.m3u8 or https://b.m3u8""#).as_deref(),
+        Some("https://cloudnestra.com/pl/master.m3u8")
+    );
+    assert!(is_turnstile_challenge(r#"<div class="cf-turnstile"></div>"#));
+
+    // 5. Vidora & Catflix helpers (including stand-in / placeholder / <1KB m3u8 filter)
+    assert!(is_hls_lol_host("https://stream.hls.lol/mbox"));
+    assert!(!is_hls_lol_host("https://lyra.example.com/file.mp4"));
+    assert_eq!(
+        first_hls_variant("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\n720p/index.m3u8\n").as_deref(),
+        Some("720p/index.m3u8")
+    );
+    assert!(contains_placeholder_marker("https://cdn.example/stand-in/master.m3u8"));
+    assert!(contains_placeholder_marker("#EXTM3U\n# placeholder clip\n"));
+    let placeholder_pl = "#EXTM3U\n#EXTINF:8.0,\nseg0.ts\n#EXTINF:8.0,\nseg1.ts\n";
+    assert!(is_placeholder_media_playlist(placeholder_pl));
+    assert!(is_suspicious_m3u8(placeholder_pl), "<1KB media playlist must be discarded");
+    // Valid short master playlist pointing to a variant must NOT be falsely discarded
+    assert!(!is_suspicious_m3u8("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n1080.m3u8\n"));
+    // Real long media playlist (>1KB and >24 segments / >180s) passes cleanly
+    let mut real_pl = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:10\n");
+    for i in 0..35 {
+        real_pl.push_str(&format!("#EXTINF:10.0,\nhttps://cdn.example/seg_{i:04}.ts\n"));
+    }
+    assert!(real_pl.len() > 1024);
+    assert!(!is_suspicious_m3u8(&real_pl));
+    let variants = parse_hls_variants(
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080.m3u8\n",
+        "https://edge.example/master.m3u8",
+    );
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0].height, 1080);
+    assert_eq!(variants[0].url, "https://edge.example/1080.m3u8");
+
+    // 6. Miruro SvelteKit __data.json devalue hydration & dead-host filter
+    assert!(is_dead_host("https://megap.shiora.top/pl/master.m3u8"));
+    assert!(!is_dead_host("https://cdn.example.com/pl/master.m3u8"));
+    let search_doc = r#"{"type":"data","nodes":[{"type":"data","data":[{"items":1},[2],{"id":3,"external_ids":4,"title":5},"show42",{"anilist":6},{"english":7},[8],"Attack on Titan","16498"]}]}"#;
+    let items = parse_search_items(search_doc).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].show_id, "show42");
+    assert_eq!(items[0].anilist_id.as_deref(), Some("16498"));
+    assert_eq!(items[0].title, "Attack on Titan");
+    let redir_doc = r#"{"type":"redirect","location":"/watch/show42/attack-on-titan?ep=1"}"#;
+    assert_eq!(parse_redirect_slug(redir_doc).as_deref(), Some("attack-on-titan"));
+    let watch_doc = r#"{"type":"chunk","id":1,"data":[{"tracks":1},[2],{"track":3,"providers":4},"dub",[5],{"provider":6,"servers":7,"subtitles":8},"kiwi",[9],[],{"server":10,"headers":11,"streams":12},"hls",{"Referer":13},[14],"https://kwik.example/",{"url":15,"format":16,"resolution":17},"https://cdn.example/aot_dub.m3u8","hls","1080p"]}"#;
+    let tracks = parse_watch_tracks(watch_doc).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].track, "dub");
+    assert_eq!(tracks[0].streams[0].0, "https://cdn.example/aot_dub.m3u8");
+    assert_eq!(tracks[0].streams[0].2, 1080);
+
+    // 7. Consumet Zoro HTTP 451 mirror failover + English Dub & Sub
+    let bad_451_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_451_addr = bad_451_listener.local_addr().unwrap();
+    let bad_451_base = format!("http://{bad_451_addr}");
+    let bad_451_app = Router::new().route(
+        "/anime/zoro/{q}",
+        get(|| async { (StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, "DMCA 451") }),
+    );
+    let bad_451_srv = tokio::spawn(async move {
+        axum::serve(bad_451_listener, bad_451_app).await.unwrap();
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let app = Router::new()
+        .route(
+            "/anime/zoro/{q}",
+            get(|| async {
+                Json(serde_json::json!({
+                    "results": [{ "id": "attack-on-titan-112", "title": "Attack on Titan", "sub": 25, "dub": 25 }]
+                }))
+            }),
+        )
+        .route(
+            "/anime/zoro/info",
+            get(|| async {
+                Json(serde_json::json!({
+                    "episodes": [{ "id": "ep-1", "number": 1 }]
+                }))
+            }),
+        )
+        .route(
+            "/anime/zoro/watch",
+            get({
+                let b = base.clone();
+                move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+                    let b = b.clone();
+                    async move {
+                        let cat = q.get("category").map(|s| s.as_str()).unwrap_or("sub");
+                        Json(serde_json::json!({
+                            "headers": { "Referer": "https://megacloud.example/" },
+                            "sources": [{ "url": format!("{b}/{cat}.m3u8"), "isM3U8": true, "quality": "1080p" }],
+                            "subtitles": [{ "url": format!("{b}/en.vtt"), "lang": "English" }]
+                        }))
+                    }
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let db_path = test_db_path("consumet");
+    let cache = Arc::new(CacheStore::open(&db_path).unwrap());
+    let cn = ConsumetClient::new(
+        HostPool::build_api_client(),
+        vec![bad_451_base, base],
+        100,
+        cache,
+        true,
+    );
+    let meta = CachedImdbMeta {
+        imdb_id: "tt2560140".to_string(),
+        media_type: "series".to_string(),
+        title: "Attack on Titan".to_string(),
+        year: Some(2013),
+        tmdb_id: Some(1429),
+        anilist_id: Some(16498),
+        episode_titles: HashMap::new(),
+        updated_at: now_unix_secs(),
+    };
+    let (streams, subs) = cn.fetch_streams_and_subs(&meta, Some(1), Some(1)).await.unwrap();
+    assert_eq!(streams.len(), 2);
+    assert!(streams.iter().any(|s| s.audio_language == "English" && s.is_hls));
+    assert!(streams.iter().any(|s| s.audio_language == "Japanese" && s.is_hls));
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].language, "eng");
+
+    // 8. Verify default Consumet mirrors & Miruro fallback priority above MovieBox
+    assert_eq!(
+        moviebox_stremio_addon::config::DEFAULT_CONSUMET_URLS,
+        &["https://consumet-api.vercel.app", "https://api.consumet.org"]
+    );
+    let mr_stream = ResolvedStream {
+        provider: "Miruro".to_string(),
+        url: "https://cdn.example/aot_mr.m3u8".to_string(),
+        format: "HLS".to_string(),
+        codec: "H.264".to_string(),
+        audio_codec: "AAC".to_string(),
+        audio_language: "English".to_string(),
+        is_hindi: false,
+        is_dual_audio: false,
+        height: 1080,
+        file_size: None,
+        filename: None,
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        resource_id: None,
+        is_dash: false,
+        is_hls: true,
+        cdn_rank: 115,
+        known_size: None,
+    };
+    let mut mb_stream = mr_stream.clone();
+    mb_stream.provider = "MovieBox".to_string();
+    mb_stream.cdn_rank = 95;
+    let pref = vec!["en".to_string(), "original".to_string()];
+    assert!(score_stream_for_webos(&mr_stream, &pref) > score_stream_for_webos(&mb_stream, &pref));
+
+    bad_451_srv.abort();
+    srv.abort();
+    let _ = std::fs::remove_file(db_path);
+}
+
+#[tokio::test]
+async fn test_aniwatch_superembed_smashystream_and_direct_link_mode() {
+    use moviebox_stremio_addon::cache::{CachedImdbMeta, CachedStreamBundle, ResolvedSubtitle};
+    use moviebox_stremio_addon::providers::aniwatch::AniwatchClient;
+    use moviebox_stremio_addon::providers::is_direct_link_safe;
+    use moviebox_stremio_addon::providers::smashystream::extract_player_tab_urls;
+    use moviebox_stremio_addon::providers::superembed::hunter_decode;
+    use std::collections::HashMap;
+
+    // 1. Aniwatch-API v2 end-to-end mock (English Dub + Japanese Sub + tracks) + +1000 ranking score
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let app = Router::new()
+        .route(
+            "/api/v2/hianime/search",
+            get(|| async {
+                Json(serde_json::json!({
+                    "success": true,
+                    "data": {
+                        "animes": [{
+                            "id": "demon-slayer-47",
+                            "name": "Demon Slayer",
+                            "episodes": { "sub": 26, "dub": 26 }
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/v2/hianime/anime/demon-slayer-47/episodes",
+            get(|| async {
+                Json(serde_json::json!({
+                    "success": true,
+                    "data": {
+                        "totalEpisodes": 26,
+                        "episodes": [{
+                            "number": 1,
+                            "title": "Cruelty",
+                            "episodeId": "demon-slayer-47?ep=1279",
+                            "isFiller": false
+                        }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/v2/hianime/episode/sources",
+            get({
+                let b = base.clone();
+                move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+                    let b = b.clone();
+                    async move {
+                        let cat = q.get("category").map(|s| s.as_str()).unwrap_or("sub");
+                        Json(serde_json::json!({
+                            "success": true,
+                            "data": {
+                                "headers": { "Referer": "https://megacloud.tv/" },
+                                "sources": [{ "url": format!("{b}/{cat}_master.m3u8"), "isM3U8": true, "quality": "1080p" }],
+                                "tracks": [{ "file": format!("{b}/en.vtt"), "label": "English", "kind": "captions" }]
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let db_path = test_db_path("aniwatch");
+    let cache = Arc::new(CacheStore::open(&db_path).unwrap());
+    let aw = AniwatchClient::new(HostPool::build_api_client(), vec![base], 100, cache, true);
+    let meta = CachedImdbMeta {
+        imdb_id: "tt9335498".to_string(),
+        media_type: "series".to_string(),
+        title: "Demon Slayer".to_string(),
+        year: Some(2019),
+        tmdb_id: Some(85937),
+        anilist_id: Some(101922),
+        episode_titles: HashMap::new(),
+        updated_at: now_unix_secs(),
+    };
+    let (streams, subs) = aw.fetch_streams_and_subs(&meta, Some(1), Some(1)).await.unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].language, "eng");
+
+    let pref = vec!["en".to_string(), "original".to_string()];
+    let aw_sub = streams.iter().find(|s| s.audio_language == "Japanese").unwrap();
+    let aw_dub = streams.iter().find(|s| s.audio_language == "English").unwrap();
+    assert!(score_stream_for_webos(aw_sub, &pref) >= 1000, "Aniwatch sub must hit +1000 tier");
+    assert!(score_stream_for_webos(aw_dub, &pref) > score_stream_for_webos(aw_sub, &pref));
+
+    // 2. SuperEmbed hunter decoder + SmashyStream tab URL extraction
+    // Encode "Hi" with base=10, charset="0123456789", offset=5, separator='|' (124): 'H'=72->77, 'i'=105->110
+    assert_eq!(hunter_decode("77|110|", b'|' as u32, "0123456789", 5, 10), "Hi");
+    let tabs = extract_player_tab_urls(
+        r#"<div data-url="https://player1.example/e/1"></div><div data-src="/alt/2"></div>"#,
+        "https://embed.smashystream.com/playere.php?tmdb=27205",
+    );
+    assert_eq!(
+        tabs,
+        vec![
+            "https://player1.example/e/1".to_string(),
+            "https://embed.smashystream.com/alt/2".to_string()
+        ]
+    );
+
+    // 3. Zero-Egress DIRECT_LINK_MODE safety filter + proxy 403 block
+    let mk_stream = |url: &str, referer: Option<&str>, origin: Option<&str>, cookie: Option<&str>, is_dash: bool| {
+        ResolvedStream {
+            provider: "DirectCDN".to_string(),
+            url: url.to_string(),
+            format: if url.ends_with(".m3u8") { "HLS".to_string() } else { "MP4".to_string() },
+            codec: "H.264".to_string(),
+            audio_codec: "AAC".to_string(),
+            audio_language: "English".to_string(),
+            is_hindi: false,
+            is_dual_audio: false,
+            height: 1080,
+            file_size: None,
+            filename: None,
+            referer: referer.map(|s| s.to_string()),
+            origin: origin.map(|s| s.to_string()),
+            user_agent: None,
+            cookie: cookie.map(|s| s.to_string()),
+            resource_id: None,
+            is_dash,
+            is_hls: url.ends_with(".m3u8"),
+            cdn_rank: 95,
+            known_size: None,
+        }
+    };
+    let s_open = mk_stream("https://open-cdn.example/movie.mp4", None, None, None, false);
+    let s_ref = mk_stream("https://locked.example/movie.m3u8", Some("https://site.example/"), None, None, false);
+    let s_orig = mk_stream("https://locked.example/orig.m3u8", None, Some("https://site.example"), None, false);
+    let s_cookie = mk_stream("https://locked.example/c.mp4", None, None, Some("sig=1"), false);
+    let s_dash = mk_stream("https://open-cdn.example/index.mpd", None, None, None, true);
+
+    assert!(is_direct_link_safe(&s_open, false));
+    assert!(!is_direct_link_safe(&s_ref, false));
+    assert!(!is_direct_link_safe(&s_orig, false));
+    assert!(!is_direct_link_safe(&s_cookie, false));
+    assert!(!is_direct_link_safe(&s_dash, false));
+
+    let secret = "direct_link_zero_egress_secret_12345";
+    let (router, state, app_db_path) = build_test_app(secret, |cfg| {
+        cfg.direct_link_mode = true;
+    });
+    state.cache.put_streams(&CachedStreamBundle {
+        cache_key: "tt7777777".to_string(),
+        streams: vec![s_open.clone(), s_ref, s_orig, s_cookie],
+        subtitles: vec![
+            ResolvedSubtitle {
+                provider: "Open".to_string(),
+                url: "https://open-cdn.example/en.vtt".to_string(),
+                language: "eng".to_string(),
+                label: "English".to_string(),
+                referer: None,
+                origin: None,
+                user_agent: None,
+                cookie: None,
+            },
+            ResolvedSubtitle {
+                provider: "Locked".to_string(),
+                url: "https://locked.example/en.vtt".to_string(),
+                language: "eng".to_string(),
+                label: "English".to_string(),
+                referer: Some("https://site.example/".to_string()),
+                origin: None,
+                user_agent: None,
+                cookie: None,
+            },
+        ],
+        expires_at: now_unix_secs() + 600,
+    });
+
+    let r_st = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{secret}/stream/movie/tt7777777.json"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_st.status(), StatusCode::OK);
+    let st_json: Value = serde_json::from_slice(&r_st.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let returned = st_json["streams"].as_array().unwrap();
+    assert_eq!(returned.len(), 1, "must drop Referer/Origin/Cookie-gated streams in DIRECT_LINK_MODE");
+    assert_eq!(returned[0]["url"], "https://open-cdn.example/movie.mp4");
+
+    let r_sub = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{secret}/subtitles/movie/tt7777777.json"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sub_json: Value = serde_json::from_slice(&r_sub.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let returned_subs = sub_json["subtitles"].as_array().unwrap();
+    assert_eq!(returned_subs.len(), 1);
+    assert_eq!(returned_subs[0]["url"], "https://open-cdn.example/en.vtt");
+
+    // Proxy routes must refuse bytes when DIRECT_LINK_MODE=true
+    let tok = state.hub.signer.sign(TokenKind::Play, "any_target", 300);
+    let r_proxy = router
+        .clone()
+        .oneshot(Request::builder().uri(format!("/play/{tok}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_proxy.status(), StatusCode::FORBIDDEN);
+    let hls_tok = state.hub.signer.sign(TokenKind::HlsAsset, "any_target", 300);
+    let r_hls = router
+        .clone()
+        .oneshot(Request::builder().uri(format!("/hls/{hls_tok}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_hls.status(), StatusCode::FORBIDDEN);
+
+    let r_health = router
+        .clone()
+        .oneshot(Request::builder().uri(format!("/{secret}/health")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let h_json: Value = serde_json::from_slice(&r_health.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(h_json["directLinkMode"], true);
+    assert!(h_json["aniwatchHosts"].is_array());
+
+    srv.abort();
+    drop(state);
+    let _ = std::fs::remove_file(db_path);
+    let _ = std::fs::remove_file(app_db_path);
+}
+
+#[tokio::test]
+async fn test_remote_config_auto_heal_and_ssrf_filter() {
+    use moviebox_stremio_addon::remote_config::{filter_safe_base_urls, sync_remote_config_once};
+
+    // Production SSRF guard must reject loopback / LAN / plaintext HTTP Gist entries
+    let safe = filter_safe_base_urls(
+        &[
+            "https://4khdhub.dad".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+            "https://192.168.1.50".to_string(),
+            "https://4khdhub.fans/".to_string(),
+        ],
+        false,
+    );
+    assert_eq!(safe, vec!["https://4khdhub.dad", "https://4khdhub.fans"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let app = Router::new()
+        .route(
+            "/ok.json",
+            get(|| async {
+                Json(serde_json::json!({
+                    "fourkhdhub_urls": ["https://4khdhub.fans", "https://4khdhub.dad"],
+                    "aniwatch_urls": ["https://aniwatch.example.org"],
+                    "smashystream_urls": ["https://alt.smashystream.example"]
+                }))
+            }),
+        )
+        .route("/fail.json", get(|| async { (StatusCode::BAD_GATEWAY, "boom") }));
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let secret = "remote_config_auto_heal_secret_12345";
+    let (router, state, db_path) = build_test_app(secret, |cfg| {
+        cfg.remote_config_url = Some(format!("{base}/ok.json"));
+    });
+    assert!(!state.hub.aniwatch.is_configured(), "starts unconfigured before sync");
+
+    let (fkh, aw, sm) = sync_remote_config_once(
+        &state.hub.api_client,
+        &format!("{base}/ok.json"),
+        &state.hub,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!((fkh, aw, sm), (2, 1, 1));
+    assert!(state.hub.aniwatch.is_configured(), "remote config activates Aniwatch live");
+    assert_eq!(
+        state.hub.fourkhdhub.host_metrics()[0].base_url,
+        "https://4khdhub.fans"
+    );
+    assert_eq!(
+        state.hub.smashystream.hosts(),
+        vec!["https://alt.smashystream.example"]
+    );
+
+    // Failed refresh must leave previously healed hosts intact
+    assert!(
+        sync_remote_config_once(&state.hub.api_client, &format!("{base}/fail.json"), &state.hub, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        state.hub.smashystream.hosts(),
+        vec!["https://alt.smashystream.example"]
+    );
+
+    let r_health = router
+        .oneshot(Request::builder().uri(format!("/{secret}/health")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let h_json: Value = serde_json::from_slice(&r_health.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(h_json["remoteConfig"]["configured"], true);
+    assert!(h_json["remoteConfig"]["lastError"].is_string());
 
     srv.abort();
     drop(state);

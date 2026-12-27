@@ -89,6 +89,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/dash/{token}/{*subpath}",
             get(dash_subpath_handler).options(|| async { cors_preflight_response() }),
         )
+        .route(
+            "/hls/{token}",
+            get(hls_handler)
+                .head(hls_handler)
+                .options(|| async { cors_preflight_response() }),
+        )
         .fallback(not_found_handler)
         .layer(middleware::from_fn_with_state(log_state, sanitized_access_log))
         .layer(cors)
@@ -131,7 +137,7 @@ async fn get_manifest(
         id: "org.personal.moviebox.stremio".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         name: "MovieBox Private Debrid".to_string(),
-        description: "Personal high-speed MovieBox / Dramachi / 4KHDHub addon with parallel HTTP Range prefetching for LG webOS & Stremio."
+        description: "⚡ The Fastest English-First Addon | Sub-Second Lookups | Netflix Auto-Failover (bingeGroup) | God-Tier Anime & Movie Matrix | Auto-Healing Domains"
             .to_string(),
         resources: vec!["stream".to_string(), "subtitles".to_string()],
         types: vec!["movie".to_string(), "series".to_string()],
@@ -144,7 +150,7 @@ async fn get_manifest(
     };
     Ok((
         StatusCode::OK,
-        [(header::CACHE_CONTROL, "public, max-age=300")],
+        [(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")],
         Json(manifest),
     )
         .into_response())
@@ -162,7 +168,7 @@ async fn get_streams(
     let base_url = infer_public_base(&headers, state.config.public_base_url.as_deref());
     match state.hub.resolve_streams_with_top_target(&content, &base_url).await {
         Ok((streams, _cache_hit, top_target_id)) => {
-            if state.config.prewarm_top_stream {
+            if state.config.prewarm_top_stream && !state.config.direct_link_mode {
                 if let Some(tid) = top_target_id {
                     let proxy = Arc::clone(&state.proxy);
                     tokio::spawn(async move {
@@ -228,25 +234,41 @@ async fn get_health(
     Path(secret): Path<String>,
 ) -> Result<Response, StatusCode> {
     verify_secret_path(&secret, &state)?;
-    let hosts: Vec<serde_json::Value> = state
-        .hub
-        .moviebox
-        .host_metrics()
-        .into_iter()
-        .map(|m| {
-            serde_json::json!({
-                "host": m.base_url,
-                "ewmaMs": m.ewma_ms.round(),
-                "successes": m.successes,
-                "failures": m.failures,
-                "cooling": m.cooldown_until.is_some()
+    let map_hosts = |metrics: Vec<crate::host_pool::HostMetrics>| -> Vec<serde_json::Value> {
+        metrics
+            .into_iter()
+            .map(|m| {
+                serde_json::json!({
+                    "host": m.base_url,
+                    "ewmaMs": m.ewma_ms.round(),
+                    "successes": m.successes,
+                    "failures": m.failures,
+                    "cooling": m.cooldown_until.is_some()
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
+    let mb_hosts = map_hosts(state.hub.moviebox.host_metrics());
+    let fkh_hosts = map_hosts(state.hub.fourkhdhub.host_metrics());
+    let aniwatch_hosts = map_hosts(state.hub.aniwatch.host_metrics());
+    let consumet_hosts = map_hosts(state.hub.consumet.host_metrics());
+    let providers = state.hub.metrics.snapshot_providers();
+    let proxy_hosts = state.proxy.metrics.snapshot_proxy_hosts();
     Ok(Json(serde_json::json!({
         "status": "ok",
+        "directLinkMode": state.config.direct_link_mode,
+        "remoteConfig": state.hub.remote_config.snapshot(),
         "activeSessions": state.proxy.active_session_count(),
-        "movieboxHosts": hosts
+        "hlsMaxConcurrentSegs": state.config.hls_max_concurrent_segs,
+        "hlsAvailablePermits": state.proxy.hls_available_permits(),
+        "softGraceMs": state.config.soft_grace_ms,
+        "providerCooldownSecs": state.config.provider_cooldown_secs,
+        "providers": providers,
+        "proxyHosts": proxy_hosts,
+        "movieboxHosts": mb_hosts,
+        "fourkhdhubHosts": fkh_hosts,
+        "aniwatchHosts": aniwatch_hosts,
+        "consumetHosts": consumet_hosts,
     }))
     .into_response())
 }
@@ -302,5 +324,18 @@ async fn dash_subpath_handler(
     state
         .proxy
         .handle_dash_asset(&token, Some(&subpath), &headers)
+        .await
+}
+
+async fn hls_handler(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let public_base = infer_public_base(&headers, state.config.public_base_url.as_deref());
+    state
+        .proxy
+        .handle_hls_asset(method, &token, &headers, &public_base)
         .await
 }

@@ -1,6 +1,10 @@
 use crate::cache::{CacheStore, RegisteredTarget};
 use crate::config::AppConfig;
+use crate::host_pool::HostPool;
+use crate::metrics::ProviderMetrics;
+use crate::providers::fourkhdhub::validate_playback_url;
 use crate::providers::moviebox::MOVIEBOX_USER_AGENT;
+use crate::providers::{origin_from_url, stable_target_id};
 use crate::security::{now_unix_secs, sanitize_url_for_log, TokenError, TokenKind, TokenSigner};
 use anyhow::{anyhow, Result};
 use axum::body::Body;
@@ -24,11 +28,18 @@ pub struct ProxyManager {
     pub cache: Arc<CacheStore>,
     pub signer: TokenSigner,
     pub stream_client: reqwest::Client,
+    /// Persistent HTTP/2 keep-alive pool shared with discovery for fast HEAD/Range-0-0 probes
+    /// and HLS/DASH manifests (eliminates cold 1.5s TLS handshakes on /play/[TOKEN]).
+    pub probe_client: reqwest::Client,
+    pub metrics: Arc<ProviderMetrics>,
     sessions: DashMap<String, Arc<StreamSession>>,
     session_locks: DashMap<String, Arc<Mutex<()>>>,
     host_max_range: DashMap<String, Arc<AtomicUsize>>,
     host_semaphores: DashMap<String, Arc<Semaphore>>,
     no_head_hosts: DashSet<String>,
+    hls_manifest_cache: DashMap<String, (String, u64)>,
+    playlist_locks: DashMap<String, Arc<Mutex<()>>>,
+    hls_seg_sem: Arc<Semaphore>,
 }
 
 struct UpstreamProbe {
@@ -81,19 +92,52 @@ impl ProxyManager {
         signer: TokenSigner,
         stream_client: reqwest::Client,
     ) -> Arc<Self> {
+        let metrics = Arc::new(ProviderMetrics::new(config.provider_cooldown_secs));
+        Self::new_with_metrics(config, cache, signer, stream_client, metrics)
+    }
+
+    pub fn new_with_metrics(
+        config: Arc<AppConfig>,
+        cache: Arc<CacheStore>,
+        signer: TokenSigner,
+        stream_client: reqwest::Client,
+        metrics: Arc<ProviderMetrics>,
+    ) -> Arc<Self> {
+        let probe_client = HostPool::build_api_client();
+        Self::new_with_clients(config, cache, signer, stream_client, probe_client, metrics)
+    }
+
+    pub fn new_with_clients(
+        config: Arc<AppConfig>,
+        cache: Arc<CacheStore>,
+        signer: TokenSigner,
+        stream_client: reqwest::Client,
+        probe_client: reqwest::Client,
+        metrics: Arc<ProviderMetrics>,
+    ) -> Arc<Self> {
+        let hls_cap = config.hls_max_concurrent_segs.max(1);
         let mgr = Arc::new(Self {
             config,
             cache,
             signer,
             stream_client,
+            probe_client,
+            metrics,
             sessions: DashMap::new(),
             session_locks: DashMap::new(),
             host_max_range: DashMap::new(),
             host_semaphores: DashMap::new(),
             no_head_hosts: DashSet::new(),
+            hls_manifest_cache: DashMap::new(),
+            playlist_locks: DashMap::new(),
+            hls_seg_sem: Arc::new(Semaphore::new(hls_cap)),
         });
         mgr.spawn_reaper();
         mgr
+    }
+
+    pub fn hls_available_permits(&self) -> usize {
+        self.hls_seg_sem.available_permits()
     }
 
     fn spawn_reaper(self: &Arc<Self>) {
@@ -180,6 +224,12 @@ impl ProxyManager {
         headers: &HeaderMap,
         public_base: &str,
     ) -> Response {
+        if self.config.direct_link_mode {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "Zero-egress DIRECT_LINK_MODE is enabled; proxy disabled",
+            );
+        }
         let target = match self.verify_and_resolve(token, TokenKind::Play) {
             Ok(t) => t,
             Err(resp) => return resp,
@@ -187,6 +237,9 @@ impl ProxyManager {
 
         if target.is_dash {
             return self.handle_dash_manifest(&target, public_base).await;
+        }
+        if target.is_hls || target.upstream_url.to_ascii_lowercase().contains(".m3u8") {
+            return self.handle_hls_manifest(method, &target, public_base).await;
         }
 
         let session = match self.get_or_create_session(&target).await {
@@ -256,7 +309,7 @@ impl ProxyManager {
             Err(resp) => return resp,
         };
 
-        match fetch_upstream_bytes_with_retry(&self.stream_client, &target, &target.upstream_url, None).await {
+        match fetch_upstream_bytes_with_retry(&self.probe_client, &target, &target.upstream_url, None).await {
             Ok((bytes, upstream_ct)) => {
                 let ct = upstream_ct.unwrap_or_else(|| target.mime_type.clone());
                 Response::builder()
@@ -276,6 +329,12 @@ impl ProxyManager {
     }
 
     pub async fn handle_dash_asset(&self, token: &str, subpath: Option<&str>, headers: &HeaderMap) -> Response {
+        if self.config.direct_link_mode {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "Zero-egress DIRECT_LINK_MODE is enabled; proxy disabled",
+            );
+        }
         let target = match self.verify_and_resolve(token, TokenKind::DashAsset) {
             Ok(t) => t,
             Err(resp) => return resp,
@@ -307,9 +366,319 @@ impl ProxyManager {
         }
     }
 
+    pub async fn handle_hls_asset(
+        &self,
+        method: Method,
+        token: &str,
+        headers: &HeaderMap,
+        public_base: &str,
+    ) -> Response {
+        if self.config.direct_link_mode {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "Zero-egress DIRECT_LINK_MODE is enabled; proxy disabled",
+            );
+        }
+        let target = match self.verify_and_resolve(token, TokenKind::HlsAsset) {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
+        let is_playlist_url = target.is_hls || target.upstream_url.to_ascii_lowercase().contains(".m3u8");
+        if is_playlist_url {
+            return self.handle_hls_manifest(method, &target, public_base).await;
+        }
+        if method == Method::HEAD {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, target.mime_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::empty())
+                .unwrap();
+        }
+        let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        // Global RAM/concurrency guard: bound in-flight HLS segment streams (Termux/low-RAM safe).
+        let permit = match tokio::time::timeout(
+            Duration::from_secs(15),
+            Arc::clone(&self.hls_seg_sem).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            _ => {
+                warn!("HLS concurrency guard saturated for {}", sanitize_url_for_log(&target.upstream_url));
+                return error_response(StatusCode::SERVICE_UNAVAILABLE, "HLS proxy concurrency limit reached");
+            }
+        };
+
+        let resp = match open_upstream_stream_with_retry(
+            &self.stream_client,
+            &target,
+            &target.upstream_url,
+            range_hdr,
+            &self.metrics,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err((status_opt, e)) => {
+                warn!("HLS segment stream open failed for {}: {e}", sanitize_url_for_log(&target.upstream_url));
+                if let Some(st) = status_opt {
+                    self.metrics.record_proxy_status(&target.allowed_host, st);
+                    if st == 403 {
+                        return error_response(StatusCode::BAD_GATEWAY, "HLS segment upstream 403");
+                    }
+                } else {
+                    self.metrics.record_proxy_status(&target.allowed_host, 502);
+                }
+                return error_response(StatusCode::BAD_GATEWAY, "HLS segment upstream error");
+            }
+        };
+
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| target.mime_type.clone());
+        let content_len = resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let content_range = resp
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let accept_ranges = resp
+            .headers()
+            .get(header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                "Content-Length, Content-Range, Accept-Ranges",
+            );
+        if let Some(cl) = content_len {
+            builder = builder.header(header::CONTENT_LENGTH, cl);
+        }
+        if let Some(cr) = content_range {
+            builder = builder.header(header::CONTENT_RANGE, cr);
+        }
+        if let Some(ar) = accept_ranges {
+            builder = builder.header(header::ACCEPT_RANGES, ar);
+        } else {
+            builder = builder.header(header::ACCEPT_RANGES, "bytes");
+        }
+
+        // Zero-copy streaming body: hold semaphore permit until EOF or client disconnect.
+        let byte_stream = resp.bytes_stream();
+        let guarded_stream = futures_util::stream::unfold(
+            (byte_stream, Some(permit)),
+            |(mut s, p)| async move {
+                match s.next().await {
+                    Some(Ok(chunk)) => Some((Ok::<Bytes, io::Error>(chunk), (s, p))),
+                    Some(Err(e)) => Some((
+                        Err(io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())),
+                        (s, None),
+                    )),
+                    None => None,
+                }
+            },
+        );
+        builder.body(Body::from_stream(guarded_stream)).unwrap()
+    }
+
+    async fn fetch_hls_playlist_cached(&self, target: &RegisteredTarget) -> Result<String> {
+        let now = now_unix_secs();
+        if let Some(entry) = self.hls_manifest_cache.get(&target.id) {
+            if entry.value().1 > now {
+                return Ok(entry.value().0.clone());
+            }
+        }
+        // Coalesce concurrent playlist fetches so identical master playlists are only fetched once.
+        let lock = self
+            .playlist_locks
+            .entry(target.id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+
+        let now = now_unix_secs();
+        if let Some(entry) = self.hls_manifest_cache.get(&target.id) {
+            if entry.value().1 > now {
+                return Ok(entry.value().0.clone());
+            }
+        }
+        let res = fetch_upstream_bytes_with_retry(
+            &self.probe_client,
+            target,
+            &target.upstream_url,
+            None,
+        )
+        .await;
+        drop(_guard);
+        self.playlist_locks.remove(&target.id);
+        let (bytes, _) = match res {
+            Ok(v) => {
+                self.metrics.record_host_success(&target.allowed_host);
+                v
+            }
+            Err(e) => {
+                let code = crate::metrics::classify_error(&e).0.unwrap_or(502);
+                self.metrics.record_proxy_status(&target.allowed_host, code);
+                return Err(e);
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        if self.hls_manifest_cache.len() > 256 {
+            self.hls_manifest_cache.retain(|_, (_, exp)| *exp > now);
+        }
+        if text.trim_start().starts_with("#EXTM3U") {
+            self.hls_manifest_cache
+                .insert(target.id.clone(), (text.clone(), now.saturating_add(30)));
+        }
+        Ok(text)
+    }
+
+    async fn handle_hls_manifest(
+        &self,
+        method: Method,
+        target: &RegisteredTarget,
+        public_base: &str,
+    ) -> Response {
+        if method == Method::HEAD {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap();
+        }
+        let raw_playlist = match self.fetch_hls_playlist_cached(target).await {
+            Ok(text) => text,
+            Err(e) => {
+                warn!("HLS manifest fetch error for {}: {e}", sanitize_url_for_log(&target.upstream_url));
+                return error_response(StatusCode::BAD_GATEWAY, "HLS manifest upstream error");
+            }
+        };
+        let rewritten = self.rewrite_hls_playlist(&raw_playlist, target, public_base);
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+            .header(header::CONTENT_LENGTH, rewritten.len().to_string())
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(rewritten))
+            .unwrap()
+    }
+
+    fn rewrite_hls_playlist(
+        &self,
+        playlist: &str,
+        parent: &RegisteredTarget,
+        public_base: &str,
+    ) -> String {
+        let Ok(base_url) = Url::parse(&parent.upstream_url) else {
+            return playlist.to_string();
+        };
+        let uri_re = Regex::new(r#"URI="([^"]+)""#).unwrap();
+        let pub_base = public_base.trim_end_matches('/');
+        let derived_origin = parent
+            .origin
+            .clone()
+            .or_else(|| parent.referer.as_deref().and_then(origin_from_url));
+
+        let sign_child = |raw_ref: &str| -> String {
+            let Ok(joined) = base_url.join(raw_ref.trim()) else {
+                return raw_ref.to_string();
+            };
+            let abs = joined.to_string();
+            let allowed = if self.config.allow_insecure_test_upstream {
+                matches!(joined.scheme(), "http" | "https")
+            } else {
+                validate_playback_url(&abs)
+            };
+            if !allowed {
+                return raw_ref.to_string();
+            }
+            let allowed_host = joined
+                .host_str()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| parent.allowed_host.clone());
+            let is_hls = abs.to_ascii_lowercase().contains(".m3u8");
+            let mime_type = if is_hls {
+                "application/vnd.apple.mpegurl".to_string()
+            } else if abs.to_ascii_lowercase().contains(".mp4")
+                || abs.to_ascii_lowercase().contains(".m4s")
+            {
+                "video/iso.segment".to_string()
+            } else if abs.to_ascii_lowercase().contains(".vtt") {
+                "text/vtt; charset=utf-8".to_string()
+            } else {
+                "video/mp2t".to_string()
+            };
+            let asset_id = stable_target_id("hls", &abs, parent.cookie.as_deref());
+            // Ephemeral HLS child/segment targets stay strictly in RAM (DashMap) — zero SQLite writes.
+            self.cache.register_ephemeral_target(RegisteredTarget {
+                id: asset_id.clone(),
+                upstream_url: abs,
+                allowed_host,
+                referer: parent.referer.clone(),
+                origin: derived_origin.clone(),
+                user_agent: parent.user_agent.clone(),
+                cookie: parent.cookie.clone(),
+                mime_type,
+                filename: None,
+                is_dash: false,
+                is_hls,
+                media_key: parent.media_key.clone(),
+                season: parent.season,
+                episode: parent.episode,
+                expires_at: parent.expires_at,
+                known_size: None,
+            });
+            let tok = self
+                .signer
+                .sign(TokenKind::HlsAsset, &asset_id, self.config.stream_token_ttl_secs);
+            format!("{pub_base}/hls/{tok}")
+        };
+
+        playlist
+            .lines()
+            .map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return String::new();
+                }
+                if trimmed.starts_with('#') {
+                    if trimmed.contains("URI=\"") {
+                        return uri_re
+                            .replace_all(trimmed, |caps: &regex::Captures| {
+                                let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                                format!("URI=\"{}\"", sign_child(inner))
+                            })
+                            .into_owned();
+                    }
+                    return trimmed.to_string();
+                }
+                sign_child(trimmed)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     async fn handle_dash_manifest(&self, target: &RegisteredTarget, public_base: &str) -> Response {
         let (bytes, _) = match fetch_upstream_bytes_with_retry(
-            &self.stream_client,
+            &self.probe_client,
             target,
             &target.upstream_url,
             None,
@@ -364,16 +733,18 @@ impl ProxyManager {
                 .unwrap_or_else(|| parent.allowed_host.clone());
 
             let asset_id = format!("{}_dash_{}", parent.id, rand::random::<u32>());
-            self.cache.register_target(RegisteredTarget {
+            self.cache.register_ephemeral_target(RegisteredTarget {
                 id: asset_id.clone(),
                 upstream_url: resolved,
                 allowed_host,
                 referer: parent.referer.clone(),
+                origin: parent.origin.clone(),
                 user_agent: parent.user_agent.clone(),
                 cookie: parent.cookie.clone(),
                 mime_type: "video/iso.segment".to_string(),
                 filename: None,
                 is_dash: false,
+                is_hls: false,
                 media_key: parent.media_key.clone(),
                 season: parent.season,
                 episode: parent.episode,
@@ -394,16 +765,18 @@ impl ProxyManager {
         }
 
         let asset_id = format!("{}_dashbase", parent.id);
-        self.cache.register_target(RegisteredTarget {
+        self.cache.register_ephemeral_target(RegisteredTarget {
             id: asset_id.clone(),
             upstream_url: base_dir,
             allowed_host: parent.allowed_host.clone(),
             referer: parent.referer.clone(),
+            origin: parent.origin.clone(),
             user_agent: parent.user_agent.clone(),
             cookie: parent.cookie.clone(),
             mime_type: "video/iso.segment".to_string(),
             filename: None,
             is_dash: false,
+            is_hls: false,
             media_key: parent.media_key.clone(),
             season: parent.season,
             episode: parent.episode,
@@ -438,14 +811,29 @@ impl ProxyManager {
         if target.is_dash {
             return;
         }
+        if target.is_hls || target.upstream_url.to_ascii_lowercase().contains(".m3u8") {
+            let _ = self.fetch_hls_playlist_cached(&target).await;
+            return;
+        }
         if let Err(e) = self.get_or_create_session(&target).await {
             debug!("Prewarm probe skipped for {target_id}: {e}");
         }
     }
 
-    fn host_tuning(&self, host: &str, max_range_atomic: &AtomicUsize) -> (usize, usize, Arc<Semaphore>) {
+    pub fn host_tuning_for(&self, host: &str, max_range_atomic: &AtomicUsize, total_size: u64) -> (usize, usize, Arc<Semaphore>) {
         let learned = max_range_atomic.load(Ordering::Relaxed);
         let is_local = host == "127.0.0.1" || host == "localhost" || self.config.chunk_size_bytes <= 256 * 1024;
+        let is_cloudflare_or_global_cdn = host.contains("cloudflare")
+            || host.contains("r2.dev")
+            || host.contains("r2.cloudflarestorage.com")
+            || host.contains("cloudfront.net")
+            || host.contains("fastly.net")
+            || host.contains("akamai")
+            || host.contains("googleusercontent.com")
+            || host.contains("googlevideo.com")
+            || host.contains("aoneroom.com")
+            || host.contains("inmoviebox.com");
+
         let (chunk_size, workers, host_cap) = if is_local {
             (
                 self.config.chunk_size_bytes.max(16 * 1024),
@@ -457,13 +845,14 @@ impl ProxyManager {
         } else if host.contains("pixeldrain.") {
             // Pixeldrain rate-limits >=8 concurrent range fetches with 403; 2MB x 4-5 yields ~1.9 MB/s reliably.
             (2 * 1024 * 1024, 4, 5)
+        } else if is_cloudflare_or_global_cdn || total_size >= 150 * 1024 * 1024 {
+            // Fast global Cloudflare/CDN upstreams: scale up to 12 parallel workers x 2MB chunks.
+            let w = 12;
+            (self.config.chunk_size_bytes.max(2 * 1024 * 1024), w, w + 1)
         } else {
-            // Fast range hosts (Dramachi, R2, GoogleUserContent): 2MB x 8 hits ~5.6 MB/s.
-            (
-                self.config.chunk_size_bytes.max(2 * 1024 * 1024),
-                self.config.prefetch_workers.clamp(6, 10),
-                self.config.prefetch_workers.clamp(6, 10) + 1,
-            )
+            // Standard fast range hosts (Dramachi, etc.): 2MB x 8.
+            let w = self.config.prefetch_workers.clamp(6, 10);
+            (self.config.chunk_size_bytes.max(2 * 1024 * 1024), w, w + 1)
         };
 
         let host_sem = self
@@ -473,6 +862,11 @@ impl ProxyManager {
             .clone();
 
         (chunk_size, workers, host_sem)
+    }
+
+    pub fn host_tuning_workers_for_host(&self, host: &str, total_size: u64) -> usize {
+        let learned = AtomicUsize::new(self.config.chunk_size_bytes.max(2 * 1024 * 1024));
+        self.host_tuning_for(host, &learned, total_size).1
     }
 
     async fn get_or_create_session(&self, target: &RegisteredTarget) -> Result<Arc<StreamSession>> {
@@ -494,7 +888,7 @@ impl ProxyManager {
             return Ok(existing.clone());
         }
 
-        let probe = probe_upstream(&self.stream_client, target, &self.no_head_hosts).await?;
+        let probe = probe_upstream(&self.probe_client, target, &self.no_head_hosts).await?;
 
         let host_key = Url::parse(&probe.final_url)
             .ok()
@@ -512,7 +906,8 @@ impl ProxyManager {
             .or_insert_with(|| Arc::new(AtomicUsize::new(initial_max)))
             .clone();
 
-        let (chunk_size, prefetch_workers, host_sem) = self.host_tuning(&host_key, &max_upstream_range);
+        let (chunk_size, prefetch_workers, host_sem) =
+            self.host_tuning_for(&host_key, &max_upstream_range, probe.total_size);
         let max_chunks = (self.config.ring_buffer_bytes / chunk_size).max(1);
         let (epoch_tx, _epoch_keepalive) = watch::channel(0u64);
         let (state_tx, _state_keepalive) = watch::channel(0u64);
@@ -1094,6 +1489,17 @@ async fn fetch_upstream_bytes_with_retry(
     url: &str,
     range_hdr: Option<&str>,
 ) -> Result<(Bytes, Option<String>)> {
+    let (bytes, _status, ct, _cr, _ar) =
+        fetch_upstream_bytes_with_headers(client, target, url, range_hdr).await?;
+    Ok((bytes, ct))
+}
+
+async fn fetch_upstream_bytes_with_headers(
+    client: &reqwest::Client,
+    target: &RegisteredTarget,
+    url: &str,
+    range_hdr: Option<&str>,
+) -> Result<(Bytes, StatusCode, Option<String>, Option<String>, Option<String>)> {
     let mut last_err = None;
     for attempt in 0..3u32 {
         let mut req = client.get(url);
@@ -1109,10 +1515,20 @@ async fn fetch_upstream_bytes_with_retry(
                     .get(header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.to_string());
+                let cr = resp
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                let ar = resp
+                    .headers()
+                    .get(header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
                 match resp.bytes().await {
                     Ok(bytes) => {
                         debug!("bytes fetch range={range_hdr:?} -> HTTP {st} got={}B", bytes.len());
-                        return Ok((bytes, ct));
+                        return Ok((bytes, st, ct, cr, ar));
                     }
                     Err(e) => {
                         debug!("bytes fetch range={range_hdr:?} -> body err: {e}");
@@ -1135,6 +1551,44 @@ async fn fetch_upstream_bytes_with_retry(
     Err(last_err.unwrap_or_else(|| anyhow!("upstream request failed")))
 }
 
+async fn open_upstream_stream_with_retry(
+    client: &reqwest::Client,
+    target: &RegisteredTarget,
+    url: &str,
+    range_hdr: Option<&str>,
+    metrics: &ProviderMetrics,
+) -> std::result::Result<reqwest::Response, (Option<u16>, anyhow::Error)> {
+    let mut last_err: Option<(Option<u16>, anyhow::Error)> = None;
+    for attempt in 0..2u32 {
+        let mut req = client.get(url);
+        req = apply_upstream_headers(req, target);
+        if let Some(r) = range_hdr {
+            req = req.header(header::RANGE, r);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                metrics.record_host_success(&target.allowed_host);
+                return Ok(resp);
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                debug!("stream open range={range_hdr:?} -> HTTP {code}");
+                let retryable = matches!(code, 429 | 500 | 502 | 503 | 504);
+                last_err = Some((Some(code), anyhow!("upstream status {code}")));
+                if !retryable {
+                    break;
+                }
+            }
+            Err(e) => {
+                debug!("stream open range={range_hdr:?} -> transport err: {e}");
+                last_err = Some((None, anyhow!("upstream transport error: {e}")));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80 * (attempt as u64 + 1))).await;
+    }
+    Err(last_err.unwrap_or_else(|| (None, anyhow!("upstream request failed"))))
+}
+
 fn apply_upstream_headers(
     mut req: reqwest::RequestBuilder,
     target: &RegisteredTarget,
@@ -1146,6 +1600,22 @@ fn apply_upstream_headers(
     req = req.header(header::USER_AGENT, ua);
     if let Some(ref referer) = target.referer {
         req = req.header(header::REFERER, referer);
+    }
+    // Origin semantics:
+    // - Some("") explicitly suppresses Origin (required by Catflix / Vidora hls.lol).
+    // - Some("https://...") sends the exact Origin.
+    // - None auto-derives Origin from Referer for HLS streams.
+    match target.origin.as_deref() {
+        Some("") => {}
+        Some(orig) => {
+            req = req.header(header::ORIGIN, orig);
+        }
+        None if target.is_hls => {
+            if let Some(derived) = target.referer.as_deref().and_then(origin_from_url) {
+                req = req.header(header::ORIGIN, derived);
+            }
+        }
+        None => {}
     }
     if let Some(ref cookie) = target.cookie {
         if !cookie.is_empty() {

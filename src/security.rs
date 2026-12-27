@@ -16,6 +16,7 @@ pub enum TokenKind {
     Play,
     Sub,
     DashAsset,
+    HlsAsset,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +161,9 @@ pub fn sanitize_path_for_log(path: &str, secret_key: &str) -> String {
     }
     if let Some(idx) = masked.find("/dash/") {
         return format!("{}/dash/[TOKEN]", &masked[..idx]);
+    }
+    if let Some(idx) = masked.find("/hls/") {
+        return format!("{}/hls/[TOKEN]", &masked[..idx]);
     }
     masked
 }

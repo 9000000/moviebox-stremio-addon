@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedImdbMeta {
@@ -16,6 +16,10 @@ pub struct CachedImdbMeta {
     pub media_type: String,
     pub title: String,
     pub year: Option<u16>,
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
+    #[serde(default)]
+    pub anilist_id: Option<u64>,
     pub episode_titles: HashMap<String, String>,
     pub updated_at: u64,
 }
@@ -52,10 +56,14 @@ pub struct ResolvedStream {
     pub file_size: Option<u64>,
     pub filename: Option<String>,
     pub referer: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
     pub user_agent: Option<String>,
     pub cookie: Option<String>,
     pub resource_id: Option<String>,
     pub is_dash: bool,
+    #[serde(default)]
+    pub is_hls: bool,
     pub cdn_rank: i32,
     #[serde(default)]
     pub known_size: Option<u64>,
@@ -68,6 +76,8 @@ pub struct ResolvedSubtitle {
     pub language: String,
     pub label: String,
     pub referer: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
     pub user_agent: Option<String>,
     pub cookie: Option<String>,
 }
@@ -86,11 +96,15 @@ pub struct RegisteredTarget {
     pub upstream_url: String,
     pub allowed_host: String,
     pub referer: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
     pub user_agent: Option<String>,
     pub cookie: Option<String>,
     pub mime_type: String,
     pub filename: Option<String>,
     pub is_dash: bool,
+    #[serde(default)]
+    pub is_hls: bool,
     pub media_key: Option<String>,
     pub season: Option<u32>,
     pub episode: Option<u32>,
@@ -99,11 +113,15 @@ pub struct RegisteredTarget {
     pub known_size: Option<u64>,
 }
 
+const STREAM_RAM_BYPASS_TTL_SECS: u64 = 15 * 60;
+const EPHEMERAL_TARGETS_MAX: usize = 16_384;
+
 pub struct CacheStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     imdb_lru: Mutex<LruCache<String, CachedImdbMeta>>,
     mapping_lru: Mutex<LruCache<String, CachedProviderMatch>>,
     stream_lru: Mutex<LruCache<String, CachedStreamBundle>>,
+    stream_ram: DashMap<String, (CachedStreamBundle, u64)>,
     kv_lru: DashMap<String, (String, u64)>,
     targets: DashMap<String, RegisteredTarget>,
 }
@@ -155,11 +173,12 @@ impl CacheStore {
             ",
         )?;
 
-        let mut store = Self {
-            conn: Mutex::new(conn),
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
             imdb_lru: Mutex::new(LruCache::new(NonZeroUsize::new(2048).unwrap())),
             mapping_lru: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
             stream_lru: Mutex::new(LruCache::new(NonZeroUsize::new(1024).unwrap())),
+            stream_ram: DashMap::new(),
             kv_lru: DashMap::new(),
             targets: DashMap::new(),
         };
@@ -167,8 +186,26 @@ impl CacheStore {
         Ok(store)
     }
 
-    fn ensure_schema_version(&mut self, expected: &str) -> Result<()> {
-        let conn = self.conn.get_mut().unwrap();
+    /// Offload synchronous SQLite writes onto Tokio's blocking thread pool when running inside
+    /// a runtime, falling back to inline execution for synchronous unit tests.
+    fn spawn_db_write<F>(&self, f: F)
+    where
+        F: FnOnce(&Connection) + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let guard = conn.lock().unwrap();
+                f(&guard);
+            });
+        } else {
+            let guard = conn.lock().unwrap();
+            f(&guard);
+        }
+    }
+
+    fn ensure_schema_version(&self, expected: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
         let current: Option<String> = conn
             .query_row(
                 "SELECT value FROM kv_store WHERE key = 'schema_version'",
@@ -226,18 +263,21 @@ impl CacheStore {
     }
 
     pub fn put_imdb_meta(&self, meta: &CachedImdbMeta) {
-        if let Ok(json) = serde_json::to_string(meta) {
-            let conn = self.conn.lock().unwrap();
-            let _ = conn.execute(
-                "INSERT INTO imdb_meta (imdb_id, payload_json, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(imdb_id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
-                params![meta.imdb_id, json, meta.updated_at as i64],
-            );
-        }
         self.imdb_lru
             .lock()
             .unwrap()
             .put(meta.imdb_id.clone(), meta.clone());
+        if let Ok(json) = serde_json::to_string(meta) {
+            let imdb_id = meta.imdb_id.clone();
+            let updated_at = meta.updated_at as i64;
+            self.spawn_db_write(move |conn| {
+                let _ = conn.execute(
+                    "INSERT INTO imdb_meta (imdb_id, payload_json, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(imdb_id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                    params![imdb_id, json, updated_at],
+                );
+            });
+        }
     }
 
     pub fn get_provider_mapping(
@@ -280,26 +320,39 @@ impl CacheStore {
 
     pub fn put_provider_mapping(&self, mapping: &CachedProviderMatch) {
         let key = format!("{}:{}", mapping.imdb_id, mapping.provider);
-        if let Ok(json) = serde_json::to_string(mapping) {
-            let conn = self.conn.lock().unwrap();
-            let _ = conn.execute(
-                "INSERT INTO provider_mappings (mapping_key, payload_json, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(mapping_key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
-                params![key, json, mapping.updated_at as i64],
-            );
-        }
         self.mapping_lru
             .lock()
             .unwrap()
-            .put(key, mapping.clone());
+            .put(key.clone(), mapping.clone());
+        if let Ok(json) = serde_json::to_string(mapping) {
+            let updated_at = mapping.updated_at as i64;
+            self.spawn_db_write(move |conn| {
+                let _ = conn.execute(
+                    "INSERT INTO provider_mappings (mapping_key, payload_json, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(mapping_key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                    params![key, json, updated_at],
+                );
+            });
+        }
     }
 
+    /// Return streams strictly from the lock-free DashMap RAM cache for the first 15 minutes
+    /// (bypassing SQLite and LRU mutexes completely), falling back to LRU + SQLite thereafter.
     pub fn get_streams(&self, cache_key: &str) -> Option<CachedStreamBundle> {
         let now = now_unix_secs();
+        if let Some(hit) = self.stream_ram.get(cache_key) {
+            let (bundle, ram_exp) = hit.value();
+            if *ram_exp > now && bundle.expires_at > now {
+                return Some(bundle.clone());
+            }
+        }
         {
             let mut lru = self.stream_lru.lock().unwrap();
             if let Some(hit) = lru.get(cache_key) {
                 if hit.expires_at > now {
+                    let ram_exp = now.saturating_add(STREAM_RAM_BYPASS_TTL_SECS).min(hit.expires_at);
+                    self.stream_ram
+                        .insert(cache_key.to_string(), (hit.clone(), ram_exp));
                     return Some(hit.clone());
                 }
             }
@@ -318,6 +371,9 @@ impl CacheStore {
         if let Some((json, expires_at)) = row {
             if expires_at > now {
                 if let Ok(parsed) = serde_json::from_str::<CachedStreamBundle>(&json) {
+                    let ram_exp = now.saturating_add(STREAM_RAM_BYPASS_TTL_SECS).min(expires_at);
+                    self.stream_ram
+                        .insert(cache_key.to_string(), (parsed.clone(), ram_exp));
                     self.stream_lru
                         .lock()
                         .unwrap()
@@ -330,18 +386,31 @@ impl CacheStore {
     }
 
     pub fn put_streams(&self, bundle: &CachedStreamBundle) {
-        if let Ok(json) = serde_json::to_string(bundle) {
-            let conn = self.conn.lock().unwrap();
-            let _ = conn.execute(
-                "INSERT INTO stream_cache (cache_key, payload_json, expires_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(cache_key) DO UPDATE SET payload_json = excluded.payload_json, expires_at = excluded.expires_at",
-                params![bundle.cache_key, json, bundle.expires_at as i64],
-            );
+        let now = now_unix_secs();
+        let ram_exp = now
+            .saturating_add(STREAM_RAM_BYPASS_TTL_SECS)
+            .min(bundle.expires_at);
+        if self.stream_ram.len() > 2048 {
+            self.stream_ram
+                .retain(|_, (b, exp)| *exp > now && b.expires_at > now);
         }
+        self.stream_ram
+            .insert(bundle.cache_key.clone(), (bundle.clone(), ram_exp));
         self.stream_lru
             .lock()
             .unwrap()
             .put(bundle.cache_key.clone(), bundle.clone());
+        if let Ok(json) = serde_json::to_string(bundle) {
+            let cache_key = bundle.cache_key.clone();
+            let expires_at = bundle.expires_at as i64;
+            self.spawn_db_write(move |conn| {
+                let _ = conn.execute(
+                    "INSERT INTO stream_cache (cache_key, payload_json, expires_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(cache_key) DO UPDATE SET payload_json = excluded.payload_json, expires_at = excluded.expires_at",
+                    params![cache_key, json, expires_at],
+                );
+            });
+        }
     }
 
     pub fn get_kv(&self, key: &str) -> Option<String> {
@@ -375,28 +444,62 @@ impl CacheStore {
         let exp = now_unix_secs().saturating_add(ttl_secs);
         self.kv_lru
             .insert(key.to_string(), (value.to_string(), exp));
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "INSERT INTO kv_store (key, value, expires_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
-            params![key, value, exp as i64],
-        );
+        let k = key.to_string();
+        let v = value.to_string();
+        let exp_i = exp as i64;
+        self.spawn_db_write(move |conn| {
+            let _ = conn.execute(
+                "INSERT INTO kv_store (key, value, expires_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
+                params![k, v, exp_i],
+            );
+        });
     }
 
+    /// Register a short-lived target (e.g. HLS/DASH segments & child playlists) strictly inside
+    /// the lock-free DashMap RAM cache with zero SQLite writes.
+    pub fn register_ephemeral_target(&self, target: RegisteredTarget) {
+        if self.targets.len() >= EPHEMERAL_TARGETS_MAX {
+            let now = now_unix_secs();
+            self.targets.retain(|_, v| v.expires_at > now);
+            // If still over cap after purging expired entries, trim oldest ephemeral segment keys.
+            if self.targets.len() >= EPHEMERAL_TARGETS_MAX {
+                let mut drop_keys = Vec::with_capacity(1024);
+                for item in self.targets.iter() {
+                    if item.key().starts_with("hls_") || item.key().contains("_dash_") {
+                        drop_keys.push(item.key().clone());
+                        if drop_keys.len() >= 1024 {
+                            break;
+                        }
+                    }
+                }
+                for k in drop_keys {
+                    self.targets.remove(&k);
+                }
+            }
+        }
+        self.targets.insert(target.id.clone(), target);
+    }
+
+    /// Register a persistent target in RAM immediately and persist to SQLite off the async runtime.
     pub fn register_target(&self, target: RegisteredTarget) {
-        if self.targets.len() > 8192 {
+        if self.targets.len() >= EPHEMERAL_TARGETS_MAX {
             let now = now_unix_secs();
             self.targets.retain(|_, v| v.expires_at > now);
         }
-        if let Ok(json) = serde_json::to_string(&target) {
-            let conn = self.conn.lock().unwrap();
-            let _ = conn.execute(
-                "INSERT INTO registered_targets (id, payload_json, expires_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, expires_at = excluded.expires_at",
-                params![target.id, json, target.expires_at as i64],
-            );
+        let id = target.id.clone();
+        let expires_at = target.expires_at as i64;
+        let serialized = serde_json::to_string(&target).ok();
+        self.targets.insert(id.clone(), target);
+        if let Some(json) = serialized {
+            self.spawn_db_write(move |conn| {
+                let _ = conn.execute(
+                    "INSERT INTO registered_targets (id, payload_json, expires_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, expires_at = excluded.expires_at",
+                    params![id, json, expires_at],
+                );
+            });
         }
-        self.targets.insert(target.id.clone(), target);
     }
 
     pub fn get_target(&self, id: &str) -> Option<RegisteredTarget> {
@@ -432,13 +535,16 @@ impl CacheStore {
         let now = now_unix_secs() as i64;
         let now_u = now as u64;
         self.targets.retain(|_, v| v.expires_at > now_u);
+        self.stream_ram
+            .retain(|_, (b, exp)| *exp > now_u && b.expires_at > now_u);
         self.kv_lru.retain(|_, v| v.1 > now_u);
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute("DELETE FROM stream_cache WHERE expires_at <= ?1", params![now]);
-        let _ = conn.execute("DELETE FROM kv_store WHERE expires_at <= ?1", params![now]);
-        let _ = conn.execute(
-            "DELETE FROM registered_targets WHERE expires_at <= ?1",
-            params![now],
-        );
+        self.spawn_db_write(move |conn| {
+            let _ = conn.execute("DELETE FROM stream_cache WHERE expires_at <= ?1", params![now]);
+            let _ = conn.execute("DELETE FROM kv_store WHERE expires_at <= ?1", params![now]);
+            let _ = conn.execute(
+                "DELETE FROM registered_targets WHERE expires_at <= ?1",
+                params![now],
+            );
+        });
     }
 }

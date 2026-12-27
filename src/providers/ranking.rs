@@ -33,64 +33,122 @@ pub struct StremioSubtitle {
 
 pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-pub fn score_stream_for_webos(stream: &ResolvedStream, preferred_audio: &[String]) -> i32 {
-    score_stream_for_webos_with_cap(stream, preferred_audio, Some(DEFAULT_MAX_FILE_SIZE_BYTES))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioTier {
+    English,
+    Original,
+    Unknown,
+    BannedRegional,
 }
 
-pub fn score_stream_for_webos_with_cap(
-    stream: &ResolvedStream,
-    preferred_audio: &[String],
-    max_file_size_bytes: Option<u64>,
-) -> i32 {
-    let mut score: i32 = 0;
-
-    // 1. Audio language preference (Hindi / Hindi Dub first, then English / English Dub)
+/// Classify a stream into the global "English-First, Original-Second" audio matrix:
+/// - Tier 1 (English / Dual-Audio English confirmed): +1000
+/// - Tier 2 (Original: Japanese, Spanish, French, Korean, or Original): +800
+/// - Tier 3 (Unknown / no metadata): +500
+/// - Banned regional-only (Hindi, Tamil, Telugu without English): -1000
+pub fn classify_audio_tier(stream: &ResolvedStream) -> AudioTier {
     let lang_lower = stream.audio_language.to_ascii_lowercase();
     let fname_lower = stream
         .filename
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let is_hindi_audio = stream.is_hindi
-        || lang_lower.contains("hindi")
-        || fname_lower.contains("hindi")
-        || fname_lower.contains("hin dub")
-        || fname_lower.contains("hindi dub");
-    let is_english_audio = lang_lower.contains("english")
-        || lang_lower == "en"
-        || lang_lower == "eng"
-        || lang_lower.contains("original")
-        || fname_lower.contains("english")
-        || fname_lower.contains("eng dub")
-        || fname_lower.contains("english dub");
+    let combined = format!("{lang_lower} {fname_lower}");
 
-    let mut matched_idx: Option<usize> = None;
-    for (idx, pref) in preferred_audio.iter().enumerate() {
-        let p = pref.trim().to_ascii_lowercase();
-        let hit = match p.as_str() {
-            "hindi" | "hi" | "hin" => is_hindi_audio || (stream.is_dual_audio && !is_english_audio),
-            "en" | "eng" | "english" => is_english_audio || stream.is_dual_audio,
-            other => lang_lower.contains(other) || fname_lower.contains(other),
-        };
-        if hit {
-            matched_idx = Some(idx);
-            break;
-        }
+    let has_token = |tokens: &[&str]| -> bool {
+        combined
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| !t.is_empty() && tokens.contains(&t))
+    };
+
+    let is_english_confirmed = has_token(&["english", "eng", "en"])
+        || combined.contains("eng dub")
+        || combined.contains("english dub");
+    let is_banned_regional = stream.is_hindi
+        || has_token(&["hindi", "hin", "hi", "tamil", "tam", "telugu", "tel"]);
+    let is_original = has_token(&[
+        "japanese", "jpn", "ja", "spanish", "spa", "es", "french", "fre", "fr", "korean", "kor",
+        "ko", "original", "sub",
+    ]);
+
+    if is_english_confirmed {
+        // Tier 1: English or Dual/Multi-Audio with confirmed English track.
+        AudioTier::English
+    } else if is_banned_regional {
+        // Pure regional-only track (no confirmed English).
+        AudioTier::BannedRegional
+    } else if is_original {
+        AudioTier::Original
+    } else {
+        AudioTier::Unknown
     }
-    if let Some(idx) = matched_idx {
-        score += 500 - (idx as i32) * 120;
-        if is_hindi_audio && stream.is_dual_audio {
-            score += 40;
-        } else if is_hindi_audio {
-            score += 25;
-        } else if is_english_audio {
-            score += 15;
+}
+
+/// True when a stream is a fast Tier-1 1080p+ English HLS/MP4 hit suitable for early-exit return.
+pub fn is_fast_english_1080p_hit(stream: &ResolvedStream) -> bool {
+    if classify_audio_tier(stream) != AudioTier::English || stream.height < 1080 {
+        return false;
+    }
+    let fmt = stream.format.to_ascii_uppercase();
+    stream.is_hls || fmt == "HLS" || fmt == "M3U8" || fmt == "MP4"
+}
+
+/// True when a stream qualifies to arm the 800ms soft-grace timer:
+/// 1080p+ English (Tier 1) or Original (Tier 2) HLS/MP4 stream.
+pub fn is_soft_grace_hit(stream: &ResolvedStream) -> bool {
+    let tier = classify_audio_tier(stream);
+    if !matches!(tier, AudioTier::English | AudioTier::Original) || stream.height < 1080 {
+        return false;
+    }
+    let fmt = stream.format.to_ascii_uppercase();
+    stream.is_hls || fmt == "HLS" || fmt == "M3U8" || fmt == "MP4"
+}
+
+/// Build the canonical Stremio `bingeGroup` identifier for automatic failover across streams:
+/// - Movie:  `moviebox-addon|movie|{imdb_id}`
+/// - Series: `moviebox-addon|series|{imdb_id}|{season}|{episode}`
+pub fn build_binge_group(
+    media_type: &str,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> String {
+    match (season, episode) {
+        (Some(s), Some(e)) if media_type.eq_ignore_ascii_case("series") => {
+            format!("moviebox-addon|series|{imdb_id}|{s}|{e}")
         }
-    } else if is_hindi_audio {
+        _ => format!("moviebox-addon|{}|{imdb_id}", media_type.to_ascii_lowercase()),
+    }
+}
+
+pub fn score_stream_for_webos(stream: &ResolvedStream, preferred_audio: &[String]) -> i32 {
+    score_stream_for_webos_with_cap(stream, preferred_audio, Some(DEFAULT_MAX_FILE_SIZE_BYTES))
+}
+
+pub fn score_stream_for_webos_with_cap(
+    stream: &ResolvedStream,
+    _preferred_audio: &[String],
+    max_file_size_bytes: Option<u64>,
+) -> i32 {
+    let tier = classify_audio_tier(stream);
+    let mut score: i32 = match tier {
+        AudioTier::English => 1000,
+        AudioTier::Original => 800,
+        AudioTier::Unknown => 500,
+        AudioTier::BannedRegional => -1000,
+    };
+
+    // Aniwatch-API receives +1000 base tier priority across both English Dub and Sub anime streams.
+    if stream.provider == "Aniwatch" && tier == AudioTier::Original {
         score += 200;
     }
 
-    // 2. LG webOS 22 (32LQ570BPSA) hardware codec & container compatibility
+    // Dual-audio with confirmed English gets a slight tie-break over single-track English.
+    if tier == AudioTier::English && stream.is_dual_audio {
+        score += 15;
+    }
+
+    // Hardware codec & container compatibility
     let vcodec = stream.codec.to_ascii_uppercase();
     let acodec = stream.audio_codec.to_ascii_uppercase();
     let fmt = stream.format.to_ascii_uppercase();
@@ -100,7 +158,6 @@ pub fn score_stream_for_webos_with_cap(
     } else if vcodec.contains("HEVC") || vcodec.contains("H.265") || vcodec.contains("X265") {
         score += 72;
     } else if vcodec.contains("AV1") {
-        // Older 32LQ570BPSA SoCs lack hardware AV1; demote below H.264/HEVC
         score -= 60;
     }
 
@@ -112,13 +169,15 @@ pub fn score_stream_for_webos_with_cap(
 
     if fmt == "MP4" {
         score += 45;
+    } else if fmt == "HLS" || fmt == "M3U8" {
+        score += 40;
     } else if fmt == "MKV" {
         score += 32;
     } else if fmt == "DASH" {
         score += 12;
     }
 
-    // 3. Resolution & smart max file-size cap (strongly demote oversized >cap remuxes over Wi-Fi)
+    // Resolution & smart max file-size cap
     score += match stream.height {
         2160.. => 120,
         1080..=2159 => 96,
@@ -136,7 +195,7 @@ pub fn score_stream_for_webos_with_cap(
         }
     }
 
-    // 4. Upstream CDN rank
+    // Upstream CDN rank
     score += stream.cdn_rank / 4;
 
     score
@@ -171,36 +230,71 @@ pub fn is_english_subtitle(lang: &str) -> bool {
         || l.contains("english")
 }
 
-/// When Hindi-only preference is active, keep only Hindi/Dual-Audio streams whenever
-/// at least one Hindi stream is available; otherwise fall back to the full list so
-/// non-Hindi titles still play cleanly.
+/// Filter out banned regional-only streams when global English/Original/Unknown streams exist.
+/// When `hindi_only` is explicitly false (global default), regional-only tracks stay out unless
+/// nothing else is available; when `hindi_only` is explicitly true, keep Hindi if present.
 pub fn filter_preferred_hindi_streams(
     streams: Vec<ResolvedStream>,
     hindi_only: bool,
 ) -> Vec<ResolvedStream> {
-    if !hindi_only {
-        return streams;
+    if hindi_only {
+        let has_hindi = streams.iter().any(|s| {
+            s.is_hindi || s.audio_language.to_ascii_lowercase().contains("hindi")
+        });
+        if !has_hindi {
+            return streams;
+        }
+        return streams
+            .into_iter()
+            .filter(|s| s.is_hindi || s.audio_language.to_ascii_lowercase().contains("hindi"))
+            .collect();
     }
-    let has_hindi = streams.iter().any(|s| {
-        s.is_hindi || s.is_dual_audio || s.audio_language.to_ascii_lowercase().contains("hindi")
-    });
-    if !has_hindi {
-        return streams;
+
+    let has_global = streams
+        .iter()
+        .any(|s| classify_audio_tier(s) != AudioTier::BannedRegional);
+    if has_global {
+        streams
+            .into_iter()
+            .filter(|s| classify_audio_tier(s) != AudioTier::BannedRegional)
+            .collect()
+    } else {
+        streams
     }
-    streams
-        .into_iter()
-        .filter(|s| {
-            s.is_hindi
-                || s.is_dual_audio
-                || s.audio_language.to_ascii_lowercase().contains("hindi")
-        })
-        .collect()
+}
+
+/// Sort subtitles globally so English tracks always lead the Stremio subtitle array.
+pub fn sort_subtitles_english_first(mut subs: Vec<StremioSubtitle>) -> Vec<StremioSubtitle> {
+    subs.sort_by_key(|s| (!is_english_subtitle(&s.lang), s.lang.to_ascii_lowercase()));
+    subs
 }
 
 pub fn format_stremio_stream(
     stream: &ResolvedStream,
     proxy_play_url: String,
     cache_hit: bool,
+) -> StremioStream {
+    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, None)
+}
+
+pub fn format_stremio_stream_for_content(
+    stream: &ResolvedStream,
+    proxy_play_url: String,
+    cache_hit: bool,
+    media_type: &str,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> StremioStream {
+    let binge = build_binge_group(media_type, imdb_id, season, episode);
+    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, Some(binge))
+}
+
+fn format_stremio_stream_inner(
+    stream: &ResolvedStream,
+    proxy_play_url: String,
+    cache_hit: bool,
+    explicit_binge_group: Option<String>,
 ) -> StremioStream {
     let res_badge = match stream.height {
         2160.. => "4K 2160p",
@@ -210,14 +304,18 @@ pub fn format_stremio_stream(
         _ => "HD",
     };
 
-    let audio_badge = if stream.is_hindi && stream.is_dual_audio {
-        "Hindi + Dual-Audio"
-    } else if stream.is_hindi {
-        "Hindi"
-    } else if stream.is_dual_audio {
-        "Dual-Audio"
-    } else {
-        stream.audio_language.as_str()
+    let audio_badge = match classify_audio_tier(stream) {
+        AudioTier::English if stream.is_dual_audio => "English • Dual-Audio",
+        AudioTier::English => "English",
+        AudioTier::Original => {
+            if stream.audio_language.is_empty() {
+                "Original"
+            } else {
+                stream.audio_language.as_str()
+            }
+        }
+        AudioTier::Unknown => "Multi / Unknown",
+        AudioTier::BannedRegional => stream.audio_language.as_str(),
     };
 
     let speed_icon = if cache_hit { "⚡" } else { "▶" };
@@ -225,6 +323,19 @@ pub fn format_stremio_stream(
         "MovieBox" => "MB",
         "Dramachi" => "DR",
         "4KHDHub" => "4KH",
+        "OllyEmbed" => "OE",
+        "Kari-MovySX" => "K-MX",
+        "Kari-VidGold" => "K-VG",
+        "EmbedSu" => "ES",
+        "VidSrc" => "VS",
+        "Aniwatch" => "AW",
+        "SuperEmbed" => "SE",
+        "SmashyStream" => "SM",
+        "Consumet" => "CN",
+        "Videasy" => "VE",
+        "Vidora" => "VD",
+        "Catflix" => "CF",
+        "Miruro" => "MR",
         other => other,
     };
 
@@ -239,11 +350,13 @@ pub fn format_stremio_stream(
         .map(|s| format!(" • 📦 {s}"))
         .unwrap_or_default();
 
-    let webos_ok = if !stream.codec.eq_ignore_ascii_case("AV1")
-        && !stream.audio_codec.eq_ignore_ascii_case("DTS")
-        && !stream.audio_codec.eq_ignore_ascii_case("TRUEHD")
+    let vcodec_upper = stream.codec.to_ascii_uppercase();
+    let acodec_upper = stream.audio_codec.to_ascii_uppercase();
+    let webos_ok = if !vcodec_upper.contains("AV1")
+        && !acodec_upper.contains("DTS")
+        && !acodec_upper.contains("TRUEHD")
     {
-        " • webOS HW✓"
+        " • HW✓"
     } else {
         ""
     };
@@ -259,12 +372,16 @@ pub fn format_stremio_stream(
         stream.provider, stream.format, stream.codec, stream.audio_codec
     );
 
-    let binge_group = format!(
-        "mb-{}-{}-{}",
-        short_prov.to_ascii_lowercase(),
-        res_badge.replace(' ', "").to_ascii_lowercase(),
-        audio_badge.replace(' ', "").to_ascii_lowercase()
-    );
+    let binge_group = explicit_binge_group.unwrap_or_else(|| {
+        format!(
+            "mb-{}-{}-{}",
+            short_prov.to_ascii_lowercase(),
+            res_badge.replace(' ', "").to_ascii_lowercase(),
+            audio_badge
+                .replace([' ', '•'], "")
+                .to_ascii_lowercase()
+        )
+    });
 
     StremioStream {
         name,

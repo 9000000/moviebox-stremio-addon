@@ -1,4 +1,5 @@
 use crate::cache::{CacheStore, CachedImdbMeta, CachedProviderMatch, ResolvedStream};
+use crate::host_pool::{is_retryable_status, HostMetrics, HostPool};
 use crate::providers::cinemeta::first_4_digit_year;
 use crate::providers::moviebox::title_similarity_score;
 use crate::security::now_unix_secs;
@@ -16,7 +17,8 @@ pub const DESKTOP_CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) A
 
 pub struct FourKhdHubClient {
     client: reqwest::Client,
-    base_url: String,
+    pool: HostPool,
+    hosts: Vec<String>,
     cache: Arc<CacheStore>,
     page_cache: DashMap<String, (String, u64)>,
 }
@@ -29,13 +31,41 @@ struct ReleaseCandidate {
 }
 
 impl FourKhdHubClient {
-    pub fn new(client: reqwest::Client, base_url: String, cache: Arc<CacheStore>) -> Self {
+    pub fn new(client: reqwest::Client, hosts: Vec<String>, hedge_delay_ms: u64, cache: Arc<CacheStore>) -> Self {
+        let cleaned: Vec<String> = hosts
+            .into_iter()
+            .map(|h| h.trim().trim_end_matches('/').to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        let hosts = if cleaned.is_empty() {
+            vec!["https://4khdhub.dad".to_string(), "https://4khdhub.fans".to_string()]
+        } else {
+            cleaned
+        };
         Self {
             client,
-            base_url: base_url.trim_end_matches('/').to_string(),
+            pool: HostPool::new(hosts.clone(), hedge_delay_ms),
+            hosts,
             cache,
             page_cache: DashMap::new(),
         }
+    }
+
+    pub fn host_metrics(&self) -> Vec<HostMetrics> {
+        self.pool.snapshot()
+    }
+
+    pub fn update_hosts(&self, new_urls: Vec<String>) -> bool {
+        self.pool.replace_hosts(new_urls)
+    }
+
+    fn primary_host(&self) -> String {
+        self.pool
+            .ranked_hosts()
+            .into_iter()
+            .next()
+            .map(|(_, u)| u)
+            .unwrap_or_else(|| self.hosts[0].clone())
     }
 
     pub async fn resolve_match(&self, meta: &CachedImdbMeta) -> Result<CachedProviderMatch> {
@@ -47,15 +77,31 @@ impl FourKhdHubClient {
         }
 
         let query: String = url::form_urlencoded::byte_serialize(meta.title.as_bytes()).collect();
-        let search_url = format!("{}/?s={query}", self.base_url);
-        let html_text = self
-            .client
-            .get(&search_url)
-            .header("User-Agent", DESKTOP_CHROME_UA)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
+        let (active_host, html_text) = self
+            .pool
+            .execute_hedged(|base_url| {
+                let client = self.client.clone();
+                let q = query.clone();
+                async move {
+                    let search_url = format!("{base_url}/?s={q}");
+                    let resp = client
+                        .get(&search_url)
+                        .header("User-Agent", DESKTOP_CHROME_UA)
+                        .header("Referer", format!("{base_url}/"))
+                        .send()
+                        .await
+                        .map_err(|e| (anyhow!("4KHDHub search transport error on {base_url}: {e}"), true))?;
+                    let code = resp.status().as_u16();
+                    if code != 200 {
+                        return Err((anyhow!("4KHDHub HTTP {code} on {base_url}"), is_retryable_status(code)));
+                    }
+                    let text = resp
+                        .text()
+                        .await
+                        .map_err(|e| (anyhow!("4KHDHub search read error: {e}"), true))?;
+                    Ok((base_url, text))
+                }
+            })
             .await?;
 
         let doc = Html::parse_document(&html_text);
@@ -97,7 +143,7 @@ impl FourKhdHubClient {
                 let full_href = if href.starts_with("http") {
                     href.to_string()
                 } else {
-                    format!("{}{}", self.base_url, href)
+                    format!("{active_host}{href}")
                 };
                 best = Some((score, full_href, title));
             }
@@ -158,15 +204,43 @@ impl FourKhdHubClient {
     }
 
     async fn fetch_and_cache_page(&self, page_url: &str) -> Result<String> {
+        let path_and_query = Url::parse(page_url)
+            .ok()
+            .map(|u| match u.query() {
+                Some(q) => format!("{}?{q}", u.path()),
+                None => u.path().to_string(),
+            })
+            .unwrap_or_else(|| page_url.to_string());
+
         let html_text = self
-            .client
-            .get(page_url)
-            .header("User-Agent", DESKTOP_CHROME_UA)
-            .header("Referer", &self.base_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
+            .pool
+            .execute_hedged(|base_url| {
+                let client = self.client.clone();
+                let rel = path_and_query.clone();
+                async move {
+                    let target = if rel.starts_with("http") {
+                        rel
+                    } else {
+                        format!("{base_url}{rel}")
+                    };
+                    let resp = client
+                        .get(&target)
+                        .header("User-Agent", DESKTOP_CHROME_UA)
+                        .header("Referer", format!("{base_url}/"))
+                        .send()
+                        .await
+                        .map_err(|e| (anyhow!("4KHDHub page transport error on {base_url}: {e}"), true))?;
+                    let code = resp.status().as_u16();
+                    if code != 200 {
+                        return Err((anyhow!("4KHDHub HTTP {code} on {base_url}"), is_retryable_status(code)));
+                    }
+                    let text = resp
+                        .text()
+                        .await
+                        .map_err(|e| (anyhow!("4KHDHub page read error: {e}"), true))?;
+                    Ok(text)
+                }
+            })
             .await?;
         if self.page_cache.len() > 64 {
             let now = now_unix_secs();
@@ -254,11 +328,13 @@ impl FourKhdHubClient {
             height: meta.height,
             file_size: verified_size.or(meta.size_bytes),
             filename: Some(title.to_string()),
-            referer: Some(self.base_url.clone()),
+            referer: Some(self.primary_host()),
+            origin: None,
             user_agent: Some(DESKTOP_CHROME_UA.to_string()),
             cookie: None,
             resource_id: None,
             is_dash: false,
+            is_hls: false,
             cdn_rank: rank_cdn_host(&current),
             known_size: verified_size,
         })
@@ -272,7 +348,7 @@ impl FourKhdHubClient {
             .client
             .get(url)
             .header("User-Agent", DESKTOP_CHROME_UA)
-            .header("Referer", &self.base_url)
+            .header("Referer", self.primary_host())
             .send()
             .await?
             .error_for_status()?

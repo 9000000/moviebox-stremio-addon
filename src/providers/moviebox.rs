@@ -17,8 +17,10 @@ use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-pub const MOVIEBOX_USER_AGENT: &str = "com.community.oneroom/50020119 (Linux; U; Android 14; en_US; 23078RKD5C; Build/UKQ1.230804.001; Cronet/135.0.7012.3)";
+pub const MOVIEBOX_USER_AGENT: &str = "com.community.oneroom/50020121 (Linux; U; Android 13; en_US; 23078RKD5C; Build/TQ2A.230405.003; Cronet/135.0.7012.3)";
 pub const MOVIEBOX_REFERER: &str = "https://sportslive.wine";
+const MOVIEBOX_APP_ID: &str = "4U01pxRu278GqCZKY9";
+const MOVIEBOX_VERSION_NAME: &str = "4.0.01.0813.03";
 
 const DEFAULT_SECRET_BYTES: [u8; 30] = [
     0xef, 0xa8, 0x91, 0x97, 0x4e, 0xec, 0xd3, 0x14, 0x8d, 0xf6, 0x3a, 0xa6, 0x11, 0x60, 0x2d,
@@ -36,6 +38,7 @@ const BUILD_SALT_PREFIX: &str =
 const DEPRECATION_MARKERS: &[&str] = &[
     "1c7de0bd3393702d9191801f15f88f8d",
     "9a0461bc39da389663bf3dbb17091d3f",
+    "80da52722ee7de7a4303290af6783424",
     "b164fbfb4347792950bdfbfb563d39d9",
     "/notice.mp4",
 ];
@@ -116,8 +119,8 @@ pub fn sign_request(
     let x_client_build = format!("{stamp}.{build_hash}");
 
     let x_client_info = format!(
-        "{{\"package_name\":\"com.community.oneroom\",\"version_name\":\"4.0.01.0813.03\",\
-         \"version_code\":50020119,\"os\":\"android\",\"os_version\":\"13\",\
+        "{{\"package_name\":\"com.community.oneroom\",\"version_name\":\"{MOVIEBOX_VERSION_NAME}\",\
+         \"version_code\":50020121,\"os\":\"android\",\"os_version\":\"13\",\
          \"install_ch\":\"ps\",\"device_id\":\"{device_id_hex32}\",\"install_store\":\"ps\",\
          \"gaid\":\"{gaid_uuid}\",\"brand\":\"Redmi\",\"model\":\"23078RKD5C\",\
          \"system_language\":\"en\",\"net\":\"NETWORK_WIFI\",\"region\":\"US\",\
@@ -135,8 +138,9 @@ pub fn sign_request(
         _ => (String::new(), String::new()),
     };
     let canon_url = canonicalize_url(url_path_and_query);
+    // Matches Kari moviebox_api.go: Accept="application/json", Content-Type="application/json;charset=UTF-8".
     let canonical = format!(
-        "{method_upper}\napplication/json\napplication/json\n{body_len_str}\n{ts_str}\n{body_md5}\n{canon_url}"
+        "{method_upper}\napplication/json\napplication/json;charset=UTF-8\n{body_len_str}\n{ts_str}\n{body_md5}\n{canon_url}"
     );
     let mac = hmac_md5_bytes(&DEFAULT_SECRET_BYTES, canonical.as_bytes());
     let x_tr_signature = format!("{ts_str}|2|{}", B64_STD.encode(mac));
@@ -232,7 +236,11 @@ struct SearchRequestBody<'a> {
     keyword: &'a str,
     page: u32,
     per_page: u32,
+    page_size: u32,
     subject_type: u32,
+    #[serde(rename = "type")]
+    req_type: u32,
+    q: &'a str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,6 +286,10 @@ impl MovieBoxClient {
         self.pool.snapshot()
     }
 
+    pub fn update_hosts(&self, new_urls: Vec<String>) -> bool {
+        self.pool.replace_hosts(new_urls)
+    }
+
     async fn ensure_jwt(&self) -> Option<String> {
         {
             let guard = self.jwt_lock.lock().await;
@@ -319,33 +331,75 @@ impl MovieBoxClient {
                 return Err(anyhow!("MovieBox hosts in cooldown"));
             }
         }
-        let Some(jwt) = self.ensure_jwt().await else {
+        let mut jwt = self.ensure_jwt().await;
+        if jwt.is_none() {
             if !self.is_local_mock {
                 self.cooldown_until
-                    .store(now_unix_secs().saturating_add(300), Ordering::Relaxed);
+                    .store(now_unix_secs().saturating_add(60), Ordering::Relaxed);
             }
             return Err(anyhow!("MovieBox visitor-login unavailable"));
-        };
-        let res = self
-            .call_raw_api(method, path_and_query, body, Some(&jwt))
+        }
+        let mut res = self
+            .call_raw_api(method, path_and_query, body, jwt.as_deref())
             .await;
+
+        // Refresh guest token once on HTTP 401/403 (matching Kari moviebox_api.go).
+        if let Err(ref e) = res {
+            let msg = e.to_string();
+            if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+                if let Some(fresh) = self.refresh_jwt().await {
+                    jwt = Some(fresh);
+                    res = self
+                        .call_raw_api(method, path_and_query, body, jwt.as_deref())
+                        .await;
+                }
+            }
+        }
+        let _ = jwt;
+
         match &res {
             Ok(val) if !self.is_local_mock => {
                 let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
                 if code != 0 {
                     self.cooldown_until
-                        .store(now_unix_secs().saturating_add(300), Ordering::Relaxed);
+                        .store(now_unix_secs().saturating_add(60), Ordering::Relaxed);
                 }
             }
             Err(e) if !self.is_local_mock => {
                 if e.to_string().contains("HTTP 406") || e.to_string().contains("HTTP 403") {
                     self.cooldown_until
-                        .store(now_unix_secs().saturating_add(300), Ordering::Relaxed);
+                        .store(now_unix_secs().saturating_add(60), Ordering::Relaxed);
                 }
             }
             _ => {}
         }
         res
+    }
+
+    async fn refresh_jwt(&self) -> Option<String> {
+        let mut guard = self.jwt_lock.lock().await;
+        match self
+            .call_raw_api("POST", "/wefeed-mobile-bff/user-api/visitor-login", Some("{}"), None)
+            .await
+        {
+            Ok(val) => {
+                let token = val
+                    .pointer("/data/token")
+                    .or_else(|| val.get("token"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                if let Some(ref t) = token {
+                    self.cache.put_kv("moviebox_jwt", t, 6 * 24 * 3600);
+                    *guard = Some(t.clone());
+                }
+                token
+            }
+            Err(e) => {
+                warn!("MovieBox visitor-login refresh failed: {e}");
+                None
+            }
+        }
     }
 
     async fn call_raw_api(
@@ -360,7 +414,8 @@ impl MovieBoxClient {
         let body_owned = body.map(|s| s.to_string());
         let jwt_owned = jwt.map(|s| s.to_string());
 
-        self.pool
+        let (json, adopted_token) = self
+            .pool
             .execute_hedged(|base_url| {
                 let client = self.client.clone();
                 let method = method_owned.clone();
@@ -374,29 +429,59 @@ impl MovieBoxClient {
                 async move {
                     let ts = now_unix_ms();
                     let rand_999 = (ts % 997) as u32;
+                    let host_header = url::Url::parse(&base_url)
+                        .ok()
+                        .and_then(|u| {
+                            u.host_str().map(|h| match u.port() {
+                                Some(p) => format!("{h}:{p}"),
+                                None => h.to_string(),
+                            })
+                        })
+                        .unwrap_or_default();
+                    let path_with_host = if !host_header.is_empty() && !path.contains("host=") {
+                        let sep = if path.contains('?') { '&' } else { '?' };
+                        format!("{path}{sep}host={host_header}")
+                    } else {
+                        path.clone()
+                    };
+                    let canon_path = canonicalize_url(&path_with_host);
                     let signed = sign_request(
                         &method,
-                        &path,
+                        &canon_path,
                         body.as_deref(),
                         ts,
                         rand_999,
                         &device_id,
                         &gaid,
                     );
-                    let url = format!("{base_url}{path}");
+                    let url = format!("{base_url}{canon_path}");
+                    let client_status = if jwt.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+                        "0"
+                    } else {
+                        "1"
+                    };
                     let mut req = match method.as_str() {
                         "POST" => client.post(&url),
                         _ => client.get(&url),
                     };
                     req = req
                         .header("Accept", "application/json")
-                        .header("Content-Type", "application/json")
-                        .header("x-client-status", "0")
+                        .header("Content-Type", "application/json;charset=UTF-8")
+                        .header("X-M-Version", MOVIEBOX_VERSION_NAME)
+                        .header("Referer", format!("{base_url}/"))
+                        .header("X-Sign-Version", "2.0")
+                        .header("X-Play-Mode", "2")
+                        .header("appid", MOVIEBOX_APP_ID)
+                        .header("region", "IN")
+                        .header("lang", "en")
+                        .header("os", "android")
+                        .header("X-Timestamp", ts.to_string())
+                        .header("X-Client-Status", client_status)
                         .header("User-Agent", signed.user_agent)
-                        .header("x-forwarded-for", signed.x_forwarded_for)
-                        .header("x-client-token", signed.x_client_token)
-                        .header("x-client-build", signed.x_client_build)
-                        .header("x-client-info", signed.x_client_info)
+                        .header("X-Forwarded-For", signed.x_forwarded_for)
+                        .header("X-Client-Token", signed.x_client_token)
+                        .header("X-Client-Build", signed.x_client_build)
+                        .header("X-Client-Info", signed.x_client_info)
                         .header("x-tr-signature", signed.x_tr_signature);
 
                     if let Some(ref tok) = jwt {
@@ -412,11 +497,13 @@ impl MovieBoxClient {
                     })?;
 
                     let status = resp.status().as_u16();
+                    let mut fresh_tok = None;
                     if let Some(x_user) = resp.headers().get("x-user").and_then(|v| v.to_str().ok()) {
                         if let Ok(parsed) = serde_json::from_str::<Value>(x_user) {
                             if let Some(tok) = parsed.get("token").and_then(|v| v.as_str()) {
                                 if !tok.is_empty() {
                                     cache.put_kv("moviebox_jwt", tok, 6 * 24 * 3600);
+                                    fresh_tok = Some(tok.to_string());
                                 }
                             }
                         }
@@ -431,10 +518,15 @@ impl MovieBoxClient {
                         .json()
                         .await
                         .map_err(|e| (anyhow!("MovieBox JSON parse error: {e}"), true))?;
-                    Ok(json)
+                    Ok((json, fresh_tok))
                 }
             })
-            .await
+            .await?;
+
+        if let Some(tok) = adopted_token {
+            *self.jwt_lock.lock().await = Some(tok);
+        }
+        Ok(json)
     }
 
     pub async fn resolve_match(&self, meta: &CachedImdbMeta) -> Result<CachedProviderMatch> {
@@ -445,36 +537,51 @@ impl MovieBoxClient {
             return Ok(cached);
         }
 
+        let subject_type = if meta.media_type == "series" { 2 } else { 1 };
         let body = serde_json::to_string(&SearchRequestBody {
             keyword: &meta.title,
             page: 1,
-            per_page: 15,
-            subject_type: 0,
+            per_page: 20,
+            page_size: 20,
+            subject_type,
+            req_type: subject_type,
+            q: &meta.title,
         })?;
 
         let search_json = self
             .call_api("POST", "/wefeed-mobile-bff/subject-api/search/v2", Some(&body))
             .await?;
 
-        let items_val = match search_json
+        // Kari moviebox_client.go: flatten search/v2 topic groups (/data/results[*].subjects)
+        // plus flat /data/items fallback some edge hosts return.
+        let mut flat_items: Vec<Value> = Vec::new();
+        if let Some(groups) = search_json.pointer("/data/results").and_then(|v| v.as_array()) {
+            for g in groups {
+                if let Some(subjects) = g.get("subjects").and_then(|v| v.as_array()) {
+                    flat_items.extend(subjects.iter().cloned());
+                }
+            }
+        }
+        if let Some(arr) = search_json
             .pointer("/data/items")
             .or_else(|| search_json.get("items"))
             .and_then(|v| v.as_array())
         {
-            Some(arr) => arr,
-            None => {
-                if !self.is_local_mock {
-                    self.cooldown_until
-                        .store(now_unix_secs().saturating_add(300), Ordering::Relaxed);
-                }
-                return Err(anyhow!("MovieBox search returned no items array"));
+            flat_items.extend(arr.iter().cloned());
+        }
+
+        if flat_items.is_empty() {
+            if !self.is_local_mock {
+                self.cooldown_until
+                    .store(now_unix_secs().saturating_add(60), Ordering::Relaxed);
             }
-        };
+            return Err(anyhow!("MovieBox search returned no items or results"));
+        }
 
         let want_series = meta.media_type == "series";
         let mut best: Option<(i32, SearchItem)> = None;
 
-        for raw in items_val {
+        for raw in &flat_items {
             if let Ok(item) = serde_json::from_value::<SearchItem>(raw.clone()) {
                 let Some(ref title) = item.title else { continue };
                 if item.subject_id.as_deref().unwrap_or("").is_empty() {
@@ -710,6 +817,7 @@ impl MovieBoxClient {
 
         let arr = payload
             .pointer("/data/streams")
+            .or_else(|| payload.pointer("/data/streamList"))
             .or_else(|| payload.pointer("/data/list"))
             .or_else(|| payload.get("streams"))
             .and_then(|v| v.as_array());
@@ -816,10 +924,12 @@ impl MovieBoxClient {
                     file_size,
                     filename: None,
                     referer: Some(MOVIEBOX_REFERER.to_string()),
+                    origin: None,
                     user_agent: Some(MOVIEBOX_USER_AGENT.to_string()),
                     cookie: sign_cookie.clone(),
                     resource_id: if rid.is_empty() { None } else { Some(rid.clone()) },
                     is_dash,
+                    is_hls: false,
                     cdn_rank: 95,
                     known_size: None,
                 });
@@ -841,10 +951,12 @@ impl MovieBoxClient {
                             file_size,
                             filename: None,
                             referer: Some(MOVIEBOX_REFERER.to_string()),
+                            origin: None,
                             user_agent: Some(MOVIEBOX_USER_AGENT.to_string()),
                             cookie: Some(cookie.clone()),
                             resource_id: if rid.is_empty() { None } else { Some(rid) },
                             is_dash: true,
+                            is_hls: false,
                             cdn_rank: 82,
                             known_size: None,
                         });
@@ -874,7 +986,9 @@ fn clean_cookie_header(raw: &str) -> String {
 
 fn extract_captions(payload: &Value, out_subs: &mut Vec<ResolvedSubtitle>) {
     let arr = payload
-        .pointer("/data/captions")
+        .pointer("/data/extCaptions")
+        .or_else(|| payload.pointer("/data/subTitleList"))
+        .or_else(|| payload.pointer("/data/captions"))
         .or_else(|| payload.pointer("/data/list"))
         .or_else(|| payload.get("captions"))
         .and_then(|v| v.as_array());
@@ -904,6 +1018,7 @@ fn extract_captions(payload: &Value, out_subs: &mut Vec<ResolvedSubtitle>) {
             language: lang,
             label,
             referer: Some(MOVIEBOX_REFERER.to_string()),
+            origin: None,
             user_agent: Some(MOVIEBOX_USER_AGENT.to_string()),
             cookie: None,
         });

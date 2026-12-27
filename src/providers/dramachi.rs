@@ -243,10 +243,12 @@ impl DramachiClient {
                 file_size: None,
                 filename,
                 referer: None,
+                origin: None,
                 user_agent: None,
                 cookie: None,
                 resource_id: Some(fid),
                 is_dash: false,
+                is_hls: false,
                 cdn_rank: 88,
                 known_size: None,
             });
