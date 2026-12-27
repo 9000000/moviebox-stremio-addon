@@ -1,6 +1,6 @@
 # Stage 1: Static musl builder
-# Note: uses rust:1.85-alpine (axum 0.8 / tokio 1.54 / reqwest 0.12 in Cargo.lock exceed rust:1.77 MSRV)
-FROM rust:1.85-alpine AS builder
+# Note: uses rust:alpine (uuid 1.29.3 / icu_* 2.4.0 / time 0.3.55 in Cargo.lock require rustc >= 1.89)
+FROM rust:alpine AS builder
 
 RUN apk add --no-cache musl-dev pkgconfig openssl-dev build-base
 
