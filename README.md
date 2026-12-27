@@ -47,7 +47,7 @@ http://127.0.0.1:7000/<YOUR_SECRET_KEY>/manifest.json
 irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 | iex
 ```
 
-Downloads the latest prebuilt `.exe`, generates a random 64-character `SECRET_KEY`, writes `.env`, starts the server in the background, and prints your Stremio install URL. Re-run the same command anytime to update without changing your `SECRET_KEY`.
+Downloads the latest prebuilt `.exe`, generates a random 64-character `SECRET_KEY`, writes `.env`, starts the server **and a free Cloudflare HTTPS Tunnel (`cloudflared`)** in the background, and prints your ready-to-paste **`https://...trycloudflare.com`** Stremio & Nuvio URL. Re-run the same command anytime to update without changing your `SECRET_KEY` (set `$env:DISABLE_TUNNEL='1'` to skip the tunnel).
 
 ### 3. Linux (One-Click Bash + Optional `systemd` User Service)
 
@@ -55,7 +55,7 @@ Downloads the latest prebuilt `.exe`, generates a random 64-character `SECRET_KE
 curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-linux.sh | bash
 ```
 
-Downloads the static `x86_64-unknown-linux-musl` binary, generates `.env`, and optionally sets up a `systemd --user` service so the addon starts automatically on boot.
+Downloads the static `x86_64-unknown-linux-musl` binary plus `cloudflared`, generates `.env`, optionally sets up `systemd --user` services, and prints your universal **`https://...trycloudflare.com`** Stremio & Nuvio URL (set `DISABLE_TUNNEL=1` to skip the tunnel).
 
 ### 4. Android (Termux)
 
@@ -65,25 +65,22 @@ Install [Termux from F-Droid](https://f-droid.org/packages/com.termux/) (not the
 curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-termux.sh | bash
 ```
 
-Acquires a wake lock, downloads the `aarch64-linux-android` binary, generates `.env`, and keeps the addon running in `tmux` (or `nohup`).
+Acquires a wake lock, installs `cloudflared`, downloads the `aarch64-linux-android` binary, generates `.env`, keeps both the addon and HTTPS tunnel running in `tmux` (or `nohup`), and prints your universal **`https://...trycloudflare.com`** URL.
 
 ---
 
-## Home Network (LAN) & Remote HTTPS Access
+## Automatic HTTPS Tunnel, Home Wi-Fi (LAN) & Permanent URLs
 
-### Home Wi-Fi / LAN (Zero Extra Setup)
+### Built-In Cloudflare Quick Tunnel (Default — Works on Stremio & Nuvio Everywhere)
 
-By default, all installers, binaries, and `docker-compose.yml` bind to `0.0.0.0:7000`, so **one running device on your home Wi-Fi can serve every other device on the same network** (protected by your 64-character `SECRET_KEY`):
+All three one-click installers automatically download and start `cloudflared` to create a free, zero-account **`https://xxxx.trycloudflare.com/<YOUR_SECRET_KEY>/manifest.json`** URL. Because it uses real **HTTPS**, it works immediately in **Stremio** (Web, Desktop, Android, Android TV, LG webOS, iOS) and **Nuvio** on any device—both on your home Wi-Fi and away from home.
 
-- Each installer automatically prints your **Home Wi-Fi URL**, e.g.:
-  ```text
-  http://192.168.1.50:7000/<YOUR_SECRET_KEY>/manifest.json
-  ```
-- **Windows Firewall note**: If other devices on your Wi-Fi cannot reach port `7000`, run PowerShell as Administrator once:
+- **Note on restarts**: Free Cloudflare Quick Tunnels generate a new random `trycloudflare.com` URL whenever the host device restarts. Re-run the installer (or check `tunnel.log`) to get the new URL, or use **Tailscale Funnel** below for a permanent URL that never changes.
+- **Home Wi-Fi / LAN (`http://<LAN-IP>:7000`)**: The server also binds to `0.0.0.0:7000` by default, which works directly in **Nuvio** and other native HTTP clients on your home Wi-Fi (Stremio requires `https://` for non-`127.0.0.1` hosts).
+- **Windows Firewall note**: If LAN HTTP clients on your Wi-Fi cannot reach port `7000`, run PowerShell as Administrator once:
   ```powershell
   New-NetFirewallRule -DisplayName "MovieBox Stremio Addon" -Direction Inbound -Protocol TCP -LocalPort 7000 -Profile Private -Action Allow
   ```
-- **HTTP vs. HTTPS**: Stremio Desktop and Android TV/mobile clients can often load LAN `http://` URLs directly, while **Stremio Web, iOS, and some Smart TVs strictly require HTTPS**—use Tailscale Funnel or Cloudflare Tunnel below for those devices or for access outside your home.
 
 ### Option A: Tailscale Funnel (Easiest — Permanent HTTPS URL)
 
@@ -118,7 +115,7 @@ See [`.env.example`](.env.example) for all options. Key toggles:
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `SECRET_KEY` | *(required)* | 16+ char URL-safe token protecting all addon routes |
-| `BIND_ADDR` | `127.0.0.1` | Bind interface (`0.0.0.0` inside Docker) |
+| `BIND_ADDR` | `0.0.0.0` | Bind interface (`0.0.0.0` for LAN + tunnel; set `127.0.0.1` for local-only) |
 | `PORT` | `7000` | HTTP listening port |
 | `DIRECT_LINK_MODE` | `false` | `false` = full local proxy; `true` = zero-egress direct CDN links only |
 | `REMOTE_CONFIG_URL` | *(unset)* | Optional HTTPS JSON URL polled every 12h for auto-healing host lists |

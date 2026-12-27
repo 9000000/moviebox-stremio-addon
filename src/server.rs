@@ -54,6 +54,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
         .allow_headers(Any)
+        .allow_private_network(true)
         .expose_headers([
             header::CONTENT_LENGTH,
             header::CONTENT_RANGE,

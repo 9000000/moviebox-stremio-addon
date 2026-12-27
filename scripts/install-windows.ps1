@@ -1,20 +1,25 @@
 <#
 .SYNOPSIS
   Zero-friction installer & updater for moviebox-stremio-addon on Windows (x64).
-  Binds to 0.0.0.0:7000 by default so any device on your home Wi-Fi can connect.
+  Binds to 0.0.0.0:7000 and starts a free Cloudflare Quick Tunnel (HTTPS) so any
+  Stremio or Nuvio device (PC, phone, TV) works immediately with zero account setup.
 .EXAMPLE
   irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 | iex
 #>
 $ErrorActionPreference = 'Stop'
 
-$Repo       = if ($env:ADDON_REPO) { $env:ADDON_REPO } else { 'Boss17536/moviebox-stremio-addon' }
-$InstallDir = if ($env:ADDON_DIR)  { $env:ADDON_DIR }  else { Join-Path $env:LOCALAPPDATA 'moviebox-stremio-addon' }
-$BindAddr   = if ($env:LOCAL_ONLY -eq '1') { '127.0.0.1' } else { '0.0.0.0' }
-$AssetName  = 'moviebox-stremio-addon-windows-x86_64.exe'
-$BinPath    = Join-Path $InstallDir 'moviebox-stremio-addon.exe'
-$EnvPath    = Join-Path $InstallDir '.env'
-$LogPath    = Join-Path $InstallDir 'addon.log'
-$ErrLogPath = Join-Path $InstallDir 'addon.err.log'
+$Repo            = if ($env:ADDON_REPO) { $env:ADDON_REPO } else { 'Boss17536/moviebox-stremio-addon' }
+$InstallDir      = if ($env:ADDON_DIR)  { $env:ADDON_DIR }  else { Join-Path $env:LOCALAPPDATA 'moviebox-stremio-addon' }
+$BindAddr        = if ($env:LOCAL_ONLY -eq '1') { '127.0.0.1' } else { '0.0.0.0' }
+$EnableTunnel    = ($env:DISABLE_TUNNEL -ne '1')
+$AssetName       = 'moviebox-stremio-addon-windows-x86_64.exe'
+$BinPath         = Join-Path $InstallDir 'moviebox-stremio-addon.exe'
+$CloudflaredPath = Join-Path $InstallDir 'cloudflared.exe'
+$EnvPath         = Join-Path $InstallDir '.env'
+$LogPath         = Join-Path $InstallDir 'addon.log'
+$ErrLogPath      = Join-Path $InstallDir 'addon.err.log'
+$TunnelLogPath   = Join-Path $InstallDir 'tunnel.log'
+$TunnelErrPath   = Join-Path $InstallDir 'tunnel.err.log'
 
 function New-RandomHex64 {
     $bytes = New-Object byte[] 32
@@ -25,6 +30,22 @@ function New-RandomHex64 {
         $rng.Dispose()
     }
     return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+
+function Invoke-FileDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        & curl.exe -fSL --retry 3 --retry-delay 2 -o $Destination $Url
+        if ($LASTEXITCODE -ne 0) {
+            throw "Download failed (curl exit $LASTEXITCODE) for $Url"
+        }
+    } else {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing
+    }
 }
 
 function Get-LanIPv4 {
@@ -49,7 +70,7 @@ function Get-LanIPv4 {
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir 'data') | Out-Null
 
-# Stop any running instance so the binary can be replaced cleanly
+# Stop any running addon instance so the binary can be replaced cleanly
 $running = Get-Process -Name 'moviebox-stremio-addon' -ErrorAction SilentlyContinue
 if ($running) {
     Write-Host '[*] Stopping running moviebox-stremio-addon process...' -ForegroundColor Yellow
@@ -57,17 +78,22 @@ if ($running) {
     Start-Sleep -Milliseconds 500
 }
 
+# Stop only our managed cloudflared instance (never touch unrelated tunnels)
+try {
+    $managedTunnels = Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -eq $CloudflaredPath -or $_.CommandLine -like '*127.0.0.1:7000*' }
+    foreach ($t in $managedTunnels) {
+        Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+} catch {}
+
 $DownloadUrl = "https://github.com/$Repo/releases/latest/download/$AssetName"
 Write-Host "[*] Downloading latest Windows release from $DownloadUrl ..." -ForegroundColor Cyan
-if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-    & curl.exe -fSL --retry 3 --retry-delay 2 -o $BinPath $DownloadUrl
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "[!] Download failed (exit $LASTEXITCODE). Make sure a GitHub Release exists at https://github.com/$Repo/releases" -ForegroundColor Red
-        exit 1
-    }
-} else {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri $DownloadUrl -OutFile $BinPath -UseBasicParsing
+try {
+    Invoke-FileDownload -Url $DownloadUrl -Destination $BinPath
+} catch {
+    Write-Host "[!] $($_.Exception.Message). Make sure a GitHub Release exists at https://github.com/$Repo/releases" -ForegroundColor Red
+    exit 1
 }
 
 # Create .env on first install; preserve existing SECRET_KEY on updates and enable LAN binding
@@ -122,22 +148,74 @@ if ($proc.HasExited) {
     exit 1
 }
 
+# Optional built-in Cloudflare Quick Tunnel (default: enabled) for universal HTTPS access
+$TunnelUrl = $null
+$TunnelPid = $null
+if ($EnableTunnel) {
+    $CfUrl = 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'
+    if (-not (Test-Path $CloudflaredPath) -or $env:UPDATE_TUNNEL -eq '1') {
+        Write-Host '[*] Downloading Cloudflare Tunnel (cloudflared) for universal HTTPS access...' -ForegroundColor Cyan
+        try {
+            Invoke-FileDownload -Url $CfUrl -Destination $CloudflaredPath
+        } catch {
+            Write-Host "[!] Could not download cloudflared ($($_.Exception.Message)). Continuing with local/LAN URLs only." -ForegroundColor Yellow
+        }
+    }
+
+    if (Test-Path $CloudflaredPath) {
+        Remove-Item $TunnelLogPath, $TunnelErrPath -ErrorAction SilentlyContinue
+        Write-Host '[*] Starting Cloudflare HTTPS Tunnel (takes ~5 seconds)...' -ForegroundColor Cyan
+        $tunnelProc = Start-Process -FilePath $CloudflaredPath `
+            -ArgumentList @('tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:7000') `
+            -WorkingDirectory $InstallDir `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $TunnelLogPath `
+            -RedirectStandardError $TunnelErrPath `
+            -PassThru
+        $TunnelPid = $tunnelProc.Id
+
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            if ($tunnelProc.HasExited) { break }
+            foreach ($logFile in @($TunnelErrPath, $TunnelLogPath)) {
+                if (Test-Path $logFile) {
+                    $content = Get-Content -Path $logFile -Raw -ErrorAction SilentlyContinue
+                    if ($content -match '(https://[a-z0-9-]+\.trycloudflare\.com)') {
+                        $TunnelUrl = $Matches[1]
+                        break
+                    }
+                }
+            }
+            if ($TunnelUrl) { break }
+        }
+    }
+}
+
 $LanIp = Get-LanIPv4
 $LocalManifest = "http://127.0.0.1:7000/$SecretKey/manifest.json"
 Write-Host ''
 Write-Host '============================================================' -ForegroundColor Green
-Write-Host " Running! (PID $($proc.Id), listening on $BindAddr:7000)" -ForegroundColor Green
-Write-Host " This PC URL         : $LocalManifest" -ForegroundColor White
-if ($LanIp -and $BindAddr -eq '0.0.0.0') {
-    Write-Host " Home Wi-Fi / LAN URL: http://${LanIp}:7000/$SecretKey/manifest.json" -ForegroundColor Cyan
-}
-Write-Host " Health Check        : http://127.0.0.1:7000/$SecretKey/health" -ForegroundColor Gray
-Write-Host " Logs                : $LogPath" -ForegroundColor Gray
-Write-Host ' Stop command        : Stop-Process -Name moviebox-stremio-addon' -ForegroundColor Gray
-if ($BindAddr -eq '0.0.0.0' -and -not $fwConfigured) {
+Write-Host " Running! (Addon PID $($proc.Id), listening on ${BindAddr}:7000)" -ForegroundColor Green
+if ($TunnelUrl) {
     Write-Host ''
-    Write-Host ' [!] If other devices on your Wi-Fi cannot connect, run once in Admin PowerShell:' -ForegroundColor Yellow
+    Write-Host ' [BEST] Universal HTTPS URL (Stremio & Nuvio on PC, Phone, TV):' -ForegroundColor Cyan
+    Write-Host "   $TunnelUrl/$SecretKey/manifest.json" -ForegroundColor White
+    Write-Host "   (Tunnel PID $TunnelPid - note: free Quick Tunnel URL resets on PC reboot)" -ForegroundColor DarkGray
+    Write-Host ''
+} elseif ($EnableTunnel) {
+    Write-Host " [!] Tunnel URL not ready yet. Check: $TunnelErrPath" -ForegroundColor Yellow
+}
+Write-Host " This PC URL (Stremio/Nuvio) : $LocalManifest" -ForegroundColor White
+if ($LanIp -and $BindAddr -eq '0.0.0.0') {
+    Write-Host " Home Wi-Fi LAN (Nuvio/HTTP) : http://${LanIp}:7000/$SecretKey/manifest.json" -ForegroundColor Gray
+}
+Write-Host " Health Check                : http://127.0.0.1:7000/$SecretKey/health" -ForegroundColor Gray
+Write-Host " Logs                        : $LogPath" -ForegroundColor Gray
+Write-Host ' Stop all                    : Stop-Process -Name moviebox-stremio-addon,cloudflared -ErrorAction SilentlyContinue' -ForegroundColor Gray
+if ($BindAddr -eq '0.0.0.0' -and -not $fwConfigured -and -not $TunnelUrl) {
+    Write-Host ''
+    Write-Host ' [!] If LAN devices cannot connect, run once in Admin PowerShell:' -ForegroundColor Yellow
     Write-Host '     New-NetFirewallRule -DisplayName "MovieBox Stremio Addon" -Direction Inbound -Protocol TCP -LocalPort 7000 -Profile Private -Action Allow' -ForegroundColor Yellow
 }
-Write-Host ' Re-run this script anytime to update to the latest release.' -ForegroundColor Gray
+Write-Host ' Re-run this script anytime to update or get a fresh HTTPS URL.' -ForegroundColor Gray
 Write-Host '============================================================' -ForegroundColor Green
