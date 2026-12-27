@@ -176,12 +176,14 @@ async fn get_streams(
                     });
                 }
             }
+            let cache_control = if streams.is_empty() {
+                "no-store"
+            } else {
+                "public, max-age=300, stale-while-revalidate=900"
+            };
             Ok((
                 StatusCode::OK,
-                [(
-                    header::CACHE_CONTROL,
-                    "public, max-age=300, stale-while-revalidate=900",
-                )],
+                [(header::CACHE_CONTROL, cache_control)],
                 Json(StreamsResponse { streams }),
             )
                 .into_response())

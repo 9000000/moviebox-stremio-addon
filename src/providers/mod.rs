@@ -17,7 +17,7 @@ pub mod vidora;
 
 use crate::cache::{
     CacheStore, CachedImdbMeta, CachedStreamBundle, RegisteredTarget, ResolvedStream,
-    ResolvedSubtitle, StreamCacheLookup, STREAM_STALE_GRACE_SECS,
+    ResolvedSubtitle, StreamCacheLookup, DIRECT_LINK_STALE_GRACE_SECS, STREAM_STALE_GRACE_SECS,
 };
 use crate::config::AppConfig;
 use crate::metrics::{classify_error, ProviderMetrics};
@@ -348,15 +348,18 @@ impl ProviderHub {
 
     /// Stale-While-Revalidate bundle lookup: serves fresh or within-grace stale bundles in <1ms
     /// and triggers a single deduplicated background refresh for stale entries.
+    /// Uses a tighter 5-minute stale window in `DIRECT_LINK_MODE` so expiring signed CDN URLs do not 403.
     pub async fn resolve_bundle_swr(
         self: &Arc<Self>,
         content: &StremioContentId,
     ) -> Result<(CachedStreamBundle, bool)> {
         let cache_key = content.cache_key();
-        match self
-            .cache
-            .get_streams_with_stale(&cache_key, STREAM_STALE_GRACE_SECS)
-        {
+        let stale_grace = if self.config.direct_link_mode {
+            DIRECT_LINK_STALE_GRACE_SECS
+        } else {
+            STREAM_STALE_GRACE_SECS
+        };
+        match self.cache.get_streams_with_stale(&cache_key, stale_grace) {
             StreamCacheLookup::Fresh(cached) => return Ok((cached, true)),
             StreamCacheLookup::Stale(stale) => {
                 if self.swr_inflight.insert(cache_key.clone()) {

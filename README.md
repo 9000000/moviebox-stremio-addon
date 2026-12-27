@@ -1,139 +1,123 @@
-# MovieBox Private Stremio Addon
+# MovieBox Stremio Addon
 
-[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust)](https://www.rust-lang.org/)
-[![Docker](https://img.shields.io/badge/Docker-Alpine%20Multi--Stage-2496ED?logo=docker)](https://www.docker.com/)
-[![Deploy to Render](https://img.shields.io/badge/Deploy-Render%20Free%20Tier-46E3B7?logo=render)](https://render.com/)
+[![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
+[![Docker GHCR](https://img.shields.io/badge/Docker-GHCR%20amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)](https://github.com/Boss17536/moviebox-stremio-addon/pkgs/container/moviebox-stremio-addon)
+[![Build & Release](https://github.com/Boss17536/moviebox-stremio-addon/actions/workflows/release.yml/badge.svg)](https://github.com/Boss17536/moviebox-stremio-addon/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A blazing-fast, English-first Stremio & Nuvio addon written in Rust (`axum 0.8` + `tokio` + `reqwest` + `dashmap` + `rusqlite`), featuring zero-buffer HLS streaming, sub-second aggressive early-exit discovery, `bingeGroup` auto-failover, zero-egress `DIRECT_LINK_MODE`, and remote auto-healing domain rotation.
+A lightweight, self-hostable Rust Stremio addon built with `axum` and `tokio`. Run it on an old laptop, Raspberry Pi, Android phone (Termux), or personal VPS for low-latency lookups, your own residential IP, and zero hosting fees.
 
 ## Features
 
-- **Zero-Buffer Zero-Copy HLS Proxy:** Streams segments straight via `axum::body::Body::from_stream` with full HTTP `Range` / `Content-Range` pass-through, concurrent playlist coalescing, and a global semaphore RAM guard for low-RAM devices (Termux / Render Free Tier).
-- **Sub-Second Discovery (800ms Soft-Grace + Aggressive Early-Exit):** Races all enabled providers inside a `JoinSet`. Any verified `1080p+` English HLS/MP4 hit arriving in `< 800ms` immediately aborts pending stragglers; other `1080p+` hits arm an 800ms grace window.
-- **Persistent HTTP/2 Keep-Alive Handshakes:** Reuses a warm HTTP/2 connection pool across API discovery, `HEAD` probes, and HLS manifests while keeping multi-socket HTTP/1.1 workers for parallel MP4/MKV Range ring-buffer fetches.
-- **Auto-Healing Remote Config:** Polls an optional raw GitHub Gist JSON URL (`REMOTE_CONFIG_URL`) at startup and every 12 hours to swap rotated upstream domains into live `HostPool` memory without restarts or recompiles.
-- **Global English-First Matrix + Netflix Auto-Failover:** Ranks confirmed English/Dual-Audio (`+1000`) above Original (`+800`) and Unknown (`+500`), sorts English subtitles first, and emits `moviebox-addon|{type}|{imdb_id}[|{season}|{episode}]` in `behaviorHints.bingeGroup`.
-- **Zero-Egress `DIRECT_LINK_MODE`:** Optional mode for free-tier cloud hosts that emits only open CDN links requiring no `Referer`, `Origin`, or `Cookie` headers and disables `/play/` and `/hls/` egress.
-- **Multi-Provider Stack:** MovieBox (updated mobile BFF signing), Kari (`MovySX`/`VidGold`), Vidora (Prism + placeholder/`< 1KB` filter), Aniwatch-API v2 (`+1000` anime tier), Miruro (SvelteKit `__data.json`), Dramachi, 4KHDHub (`.dad`/`.fans` failover), SuperEmbed, SmashyStream, plus optional toggles for Consumet, Embed.su/VidSrc, Videasy, and Catflix.
-- **Real-Time Observability:** `/{SECRET_KEY}/health` exposes per-provider `hitRate`, `p50LatencyMs`, `p95LatencyMs`, `errorCounts` (`http403`, `http502`, `timeouts`), breaker cooldown state, host pool health, and remote config sync status.
+- **Sub-Second Lookups & Stale-While-Revalidate (SWR)**: Lock-free in-memory `DashMap` RAM cache backed by SQLite, request coalescing, and automatic next-episode prewarming so binge-watching resolves in milliseconds.
+- **Auto-Healing Domains**: Optional `REMOTE_CONFIG_URL` polls a JSON config at startup and every 12 hours to refresh upstream hosts without restarting your binary.
+- **Netflix-Style Auto-Failover (`bingeGroup`)**: Emits consistent `behaviorHints.bingeGroup` identifiers and multi-mirror CDN candidates so Stremio automatically falls over to the next stream if a host errors out.
+- **Zero-Egress Direct-Link Mode**: Toggle `DIRECT_LINK_MODE=true` for free-tier PaaS hosts to emit header-free direct CDN links with zero video bandwidth proxying, or keep `DIRECT_LINK_MODE=false` locally for the full zero-copy HLS and parallel Range ring-buffer proxy.
+- **English-First Ranking & Hardened Security**: Prioritizes English/Dual-Audio and Original tracks, verifies your path `SECRET_KEY` in constant time, signs proxy URLs with HMAC-SHA256, and guards scraped URLs against SSRF.
 
-## Install on Stremio via Render (Free Tier)
+---
 
-1. Push this repository to GitHub (private or public).
-2. Create a **New Web Service** on [Render](https://render.com/) -> **Docker** runtime -> select your repo.
-3. Add the minimum environment variables in Render:
-   - `SECRET_KEY` — random URL-safe token (16+ chars, e.g. `openssl rand -hex 32`)
-   - `BIND_ADDR=0.0.0.0`
-   - `DIRECT_LINK_MODE=true` *(recommended on free-tier bandwidth caps; set `false` for full proxy mode)*
-   - `REMOTE_CONFIG_URL=https://gist.githubusercontent.com/<user>/<id>/raw/config.json` *(optional)*
-   - `ANIWATCH_API_URLS=https://your-aniwatch-api.example.com` *(optional self-hosted Aniwatch v2)*
-4. Deploy. Once live, install in Stremio using:
-   ```text
-   https://<your-service>.onrender.com/<SECRET_KEY>/manifest.json
-   ```
-5. Monitor upstream health at:
-   ```text
-   https://<your-service>.onrender.com/<SECRET_KEY>/health
-   ```
+## Quick Start
 
-> **Note:** On Render Free Tier, `DIRECT_LINK_MODE=true` keeps egress near zero by filtering out hotlink-locked streams that require `Referer`/`Origin`/`Cookie`. For full proxied support across hotlink-locked CDNs, self-host with Docker or a VPS.
-
-## Self-Hosting
-
-### `docker-compose.yml`
-
-```yaml
-services:
-  moviebox-addon:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: moviebox-stremio-addon
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      BIND_ADDR: "0.0.0.0"
-      PORT: "7000"
-      SQLITE_PATH: "/app/data/moviebox_addon.db"
-    ports:
-      - "127.0.0.1:7000:7000"
-    volumes:
-      - addon_data:/app/data
-    read_only: true
-    tmpfs:
-      - /tmp
-    security_opt:
-      - no-new-privileges:true
-    mem_limit: 256m
-
-volumes:
-  addon_data:
-```
-
-Run with:
+### 1. Docker (Recommended — Linux, macOS, Windows, VPS)
 
 ```bash
+git clone https://github.com/Boss17536/moviebox-stremio-addon.git
+cd moviebox-stremio-addon
 cp .env.example .env
-# Edit .env with a strong SECRET_KEY
-docker compose up -d --build
+
+# Generate a random 64-character SECRET_KEY and save it into .env
+sed -i "s/^SECRET_KEY=.*/SECRET_KEY=$(openssl rand -hex 32)/" .env
+
+# Create data dir owned by container non-root user (UID 10001)
+mkdir -p data && sudo chown 10001:10001 data
+
+# Start the addon (add --profile autoupdate to auto-pull new releases every 6h)
+docker compose up -d
 ```
 
-### `.env.example` (Key Toggles)
-
-```dotenv
-SECRET_KEY=change_me_to_random_hex
-BIND_ADDR=0.0.0.0
-PORT=7000
-
-# Zero-Egress Mode (true for free PaaS; false for full zero-copy HLS/Range proxy)
-DIRECT_LINK_MODE=false
-
-# Remote Config Auto-Heal (raw GitHub Gist JSON polled at startup & every 12h)
-# REMOTE_CONFIG_URL=https://gist.githubusercontent.com/<user>/<id>/raw/config.json
-
-# Proxy & Discovery Tuning
-HLS_MAX_CONCURRENT_SEGS=8
-SOFT_GRACE_MS=800
-PROVIDER_COOLDOWN_SECS=60
-PREFERRED_AUDIO=en,original
-HINDI_ONLY=false
-PREWARM_TOP_STREAM=true
-
-# Providers
-ENABLE_4KHDHUB=true
-FOURKHDHUB_URLS=https://4khdhub.dad,https://4khdhub.fans
-ENABLE_DRAMACHI=true
-ENABLE_OLLYEMBED=true
-ENABLE_KARI_UPSTREAM=true
-ENABLE_VIDORA=true
-ENABLE_SUPEREMBED=true
-ENABLE_SMASHYSTREAM=true
-ENABLE_ANIWATCH=true
-# ANIWATCH_API_URLS=https://your-aniwatch-api.example.com
-ENABLE_MIRURO=true
-
-# PoW / bot-gated or DMCA-blocked providers (disabled by default)
-ENABLE_CONSUMET=false
-ENABLE_EMBED_SU=false
-ENABLE_VIDEASY=false
-ENABLE_CATFLIX=false
+Install in Stremio Desktop using:
+```text
+http://127.0.0.1:7000/<YOUR_SECRET_KEY>/manifest.json
 ```
 
-### Remote Config JSON Format (GitHub Gist)
+### 2. Windows (One-Click PowerShell)
 
-```json
-{
-  "fourkhdhub_urls": ["https://4khdhub.dad", "https://4khdhub.fans"],
-  "aniwatch_urls": ["https://your-aniwatch-api.example.com"],
-  "smashystream_urls": ["https://embed.smashystream.com"]
-}
+```powershell
+irm https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-windows.ps1 | iex
 ```
 
-## Development & Tests
+Downloads the latest prebuilt `.exe`, generates a random 64-character `SECRET_KEY`, writes `.env`, starts the server in the background, and prints your Stremio install URL. Re-run the same command anytime to update without changing your `SECRET_KEY`.
+
+### 3. Linux (One-Click Bash + Optional `systemd` User Service)
 
 ```bash
-cargo test --all-targets
+curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-linux.sh | bash
 ```
 
-See [`.env.example`](.env.example) for the complete list of environment variables and tuning knobs.
+Downloads the static `x86_64-unknown-linux-musl` binary, generates `.env`, and optionally sets up a `systemd --user` service so the addon starts automatically on boot.
+
+### 4. Android (Termux)
+
+Install [Termux from F-Droid](https://f-droid.org/packages/com.termux/) (not the outdated Play Store build), then run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-termux.sh | bash
+```
+
+Acquires a wake lock, downloads the `aarch64-linux-android` binary, generates `.env`, and keeps the addon running in `tmux` (or `nohup`).
+
+---
+
+## HTTPS / Remote Access (For Smart TVs, Phones & Stremio Web)
+
+Stremio Desktop accepts `http://127.0.0.1:7000/...` on the same machine, but **Android, iOS, Smart TVs, and Stremio Web require HTTPS**. You can get a free, permanent `https://` URL without opening router ports:
+
+### Option A: Tailscale Funnel (Easiest — Permanent HTTPS URL)
+
+1. Install [Tailscale](https://tailscale.com/download) on the machine running the addon and enable **Funnel** in your Tailscale admin console.
+2. Expose local port `7000`:
+   ```bash
+   tailscale funnel 7000
+   ```
+3. Tailscale prints a permanent HTTPS URL like `https://<machine>.<tailnet>.ts.net`. Your Stremio install URL becomes:
+   ```text
+   https://<machine>.<tailnet>.ts.net/<YOUR_SECRET_KEY>/manifest.json
+   ```
+
+### Option B: Cloudflare Tunnel (`cloudflared`)
+
+- **Quick temporary HTTPS URL (no domain needed)**:
+  ```bash
+  cloudflared tunnel --url http://127.0.0.1:7000
+  ```
+- **Permanent HTTPS URL (with your own domain)**:
+  Create a tunnel in the Cloudflare Zero Trust dashboard pointing `streams.yourdomain.com` to `http://127.0.0.1:7000`, and install:
+  ```text
+  https://streams.yourdomain.com/<YOUR_SECRET_KEY>/manifest.json
+  ```
+
+---
+
+## Configuration (`.env`)
+
+See [`.env.example`](.env.example) for all options. Key toggles:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `SECRET_KEY` | *(required)* | 16+ char URL-safe token protecting all addon routes |
+| `BIND_ADDR` | `127.0.0.1` | Bind interface (`0.0.0.0` inside Docker) |
+| `PORT` | `7000` | HTTP listening port |
+| `DIRECT_LINK_MODE` | `false` | `false` = full local proxy; `true` = zero-egress direct CDN links only |
+| `REMOTE_CONFIG_URL` | *(unset)* | Optional HTTPS JSON URL polled every 12h for auto-healing host lists |
+| `ANIWATCH_API_URLS` | *(unset)* | Comma-separated self-hosted `aniwatch-api` v2 URLs for 1080p HLS anime |
+
+---
+
+## Player & Codec Compatibility Disclaimer
+
+Streams packaged as **`MKV`**, **`HEVC` (H.265)**, or **`EAC3` / `DTS` / `TrueHD`** are marked with `behaviorHints.notWebReady: true` (`Ext/HW` badge). They **will not play in Stremio Web's browser HTML5 player** and may fail on some Smart TV web players. Use **Stremio Desktop**, the **Stremio Android app**, or an external player (**VLC** / **mpv** / **ExoPlayer**) for full codec support.
+
+## Disclaimer
+
+This software is a self-hosted indexing and streaming proxy tool provided for educational and personal use. You are solely responsible for how you deploy and configure it in your jurisdiction.

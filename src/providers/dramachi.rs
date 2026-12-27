@@ -101,7 +101,7 @@ impl DramachiClient {
         }
 
         let Some((_, id, title)) = best else {
-            self.cache.put_kv(&miss_key, "1", 600);
+            self.cache.put_kv(&miss_key, "1", 180);
             return Err(anyhow!("No Dramachi match for {}", meta.title));
         };
         let details_url = format!("{}/?interface=title_v2&id={id}", self.base_url);

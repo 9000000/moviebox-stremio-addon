@@ -167,7 +167,7 @@ impl FourKhdHubClient {
         }
 
         let Some((_, page_url, title)) = best else {
-            self.cache.put_kv(&miss_key, "1", 600);
+            self.cache.put_kv(&miss_key, "1", 180);
             return Err(anyhow!("No 4KHDHub match for {}", meta.title));
         };
         let mapped = CachedProviderMatch {
@@ -227,8 +227,8 @@ impl FourKhdHubClient {
                 biased;
                 res = futs.next() => {
                     let Some(item) = res else { break };
-                    if let Ok(stream) = item {
-                        streams.push(stream);
+                    if let Ok(resolved) = item {
+                        streams.extend(resolved);
                         if streams.len() >= 2 && grace_sleep.is_none() {
                             grace_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(350))));
                         }
@@ -300,11 +300,12 @@ impl FourKhdHubClient {
         Ok(parsed)
     }
 
-    async fn resolve_candidate(&self, cand: ReleaseCandidate) -> Result<ResolvedStream> {
+    async fn resolve_candidate(&self, cand: ReleaseCandidate) -> Result<Vec<ResolvedStream>> {
         let mut last_err = anyhow!("no mirror URLs");
         for mirror_url in cand.mirror_urls {
             match self.resolve_single_mirror(&cand.title, cand.size_bytes, &mirror_url).await {
-                Ok(stream) => return Ok(stream),
+                Ok(streams) if !streams.is_empty() => return Ok(streams),
+                Ok(_) => last_err = anyhow!("mirror yielded no streams"),
                 Err(e) => last_err = e,
             }
         }
@@ -316,10 +317,9 @@ impl FourKhdHubClient {
         title: &str,
         size_bytes: Option<u64>,
         mirror_url: &str,
-    ) -> Result<ResolvedStream> {
+    ) -> Result<Vec<ResolvedStream>> {
         let mut current = mirror_url.to_string();
-        let mut verified_size: Option<u64> = None;
-        let mut needs_referer = true;
+        let mut resolved_targets: Vec<(String, Option<u64>, bool)> = Vec::new();
 
         for _ in 0..4 {
             if let Some(norm) = normalize_mirror_url(&current) {
@@ -344,50 +344,60 @@ impl FourKhdHubClient {
                     .ok_or_else(|| anyhow!("HubCloud resolver download link missing"))?;
                 let resolver_body = self.fetch_mirror_page(&resolver_url).await?;
                 let direct_links = extract_hubcloud_cdn_links(&resolver_body);
-                let (best, probed_size, open_no_referer) = self
-                    .pick_verified_media_link(&direct_links, &resolver_url)
-                    .await
-                    .ok_or_else(|| anyhow!("HubCloud resolver yielded no playable media CDN link"))?;
-                current = best;
-                verified_size = probed_size;
-                needs_referer = !open_no_referer;
+                resolved_targets = self
+                    .pick_verified_media_links(&direct_links, &resolver_url)
+                    .await;
+                if resolved_targets.is_empty() {
+                    return Err(anyhow!("HubCloud resolver yielded no playable media CDN link"));
+                }
                 break;
             } else {
                 break;
             }
         }
 
-        if let Some(norm) = normalize_mirror_url(&current) {
-            current = norm;
-        }
-        current = sanitize_media_url(&current);
-        if is_intermediate_mirror_url(&current) || !validate_playback_url(&current) {
-            return Err(anyhow!("4KHDHub resolved URL remained intermediate or failed SSRF guard"));
+        if resolved_targets.is_empty() {
+            if let Some(norm) = normalize_mirror_url(&current) {
+                current = norm;
+            }
+            resolved_targets.push((current, None, false));
         }
 
-        let meta = parse_release_metadata(title, &current, size_bytes);
-        Ok(ResolvedStream {
-            provider: "4KHDHub".to_string(),
-            url: current.clone(),
-            format: meta.container,
-            codec: meta.video_codec,
-            audio_codec: meta.audio_codec,
-            audio_language: meta.audio_language,
-            is_hindi: meta.is_hindi,
-            is_dual_audio: meta.is_dual_audio,
-            height: meta.height,
-            file_size: verified_size.or(meta.size_bytes),
-            filename: Some(title.to_string()),
-            referer: if needs_referer { Some(self.primary_host()) } else { None },
-            origin: None,
-            user_agent: Some(DESKTOP_CHROME_UA.to_string()),
-            cookie: None,
-            resource_id: None,
-            is_dash: false,
-            is_hls: false,
-            cdn_rank: rank_cdn_host(&current),
-            known_size: verified_size,
-        })
+        let mut out = Vec::with_capacity(resolved_targets.len());
+        for (raw_url, verified_size, open_no_referer) in resolved_targets {
+            let final_url = sanitize_media_url(&raw_url);
+            if is_intermediate_mirror_url(&final_url) || !validate_playback_url(&final_url) {
+                continue;
+            }
+            let needs_referer = !open_no_referer;
+            let meta = parse_release_metadata(title, &final_url, size_bytes);
+            out.push(ResolvedStream {
+                provider: "4KHDHub".to_string(),
+                url: final_url.clone(),
+                format: meta.container,
+                codec: meta.video_codec,
+                audio_codec: meta.audio_codec,
+                audio_language: meta.audio_language,
+                is_hindi: meta.is_hindi,
+                is_dual_audio: meta.is_dual_audio,
+                height: meta.height,
+                file_size: verified_size.or(meta.size_bytes),
+                filename: Some(title.to_string()),
+                referer: if needs_referer { Some(self.primary_host()) } else { None },
+                origin: None,
+                user_agent: Some(DESKTOP_CHROME_UA.to_string()),
+                cookie: None,
+                resource_id: None,
+                is_dash: false,
+                is_hls: false,
+                cdn_rank: rank_cdn_host(&final_url),
+                known_size: verified_size,
+            });
+        }
+        if out.is_empty() {
+            return Err(anyhow!("4KHDHub resolved URL remained intermediate or failed SSRF guard"));
+        }
+        Ok(out)
     }
 
     async fn fetch_mirror_page(&self, url: &str) -> Result<String> {
@@ -408,12 +418,12 @@ impl FourKhdHubClient {
 
     /// Concurrently preflight candidate CDN links with a 4 KiB Range probe, skipping any HTML landing pages or JSON quota errors.
     /// Probes WITHOUT Referer first so open CDNs (eligible for Zero-Egress `DIRECT_LINK_MODE`) are accurately marked header-free.
-    /// Returns immediately once a tier-1 CDN verifies (or after 180ms grace for lower-tier hosts) instead of blocking on dead stragglers.
-    async fn pick_verified_media_link(
+    /// Returns up to 2 distinct verified CDN hosts so Stremio `bingeGroup` can auto-failover if one host hits HTTP 403 quota.
+    async fn pick_verified_media_links(
         &self,
         candidates: &[String],
         referer: &str,
-    ) -> Option<(String, Option<u64>, bool)> {
+    ) -> Vec<(String, Option<u64>, bool)> {
         let mut ordered = candidates.to_vec();
         ordered.sort_by(|a, b| {
             let a_media = a.to_ascii_lowercase().contains(".mkv") || a.to_ascii_lowercase().contains(".mp4");
@@ -496,13 +506,17 @@ impl FourKhdHubClient {
                 res = futs.next() => {
                     let Some(item) = res else { break };
                     if let Some(hit) = item {
-                        let is_tier1 = hit.0 >= 84 && hit.4;
+                        let tier1_count = valid.iter().filter(|h: &&(i32, std::cmp::Reverse<usize>, String, Option<u64>, bool)| h.0 >= 80 && h.4).count();
+                        let is_tier1 = hit.0 >= 80 && hit.4;
                         valid.push(hit);
-                        if is_tier1 {
+                        if is_tier1 && tier1_count >= 1 {
+                            // Two distinct-or-high-tier open CDNs verified -> stop immediately.
                             break;
                         }
                         if grace_sleep.is_none() {
-                            grace_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(180))));
+                            // Wait briefly for a second mirror (or a non-workers.dev host to beat workers.dev).
+                            let ms = if is_tier1 { 220 } else { 400 };
+                            grace_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
                         }
                     }
                 }
@@ -517,7 +531,21 @@ impl FourKhdHubClient {
         }
 
         valid.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        valid.into_iter().next().map(|(_, _, u, sz, open)| (u, sz, open))
+        let mut out = Vec::new();
+        let mut seen_hosts = std::collections::HashSet::new();
+        for (_, _, u, sz, open) in valid {
+            let host = Url::parse(&u)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(|h| h.to_ascii_lowercase()))
+                .unwrap_or_default();
+            if seen_hosts.insert(host) {
+                out.push((u, sz, open));
+                if out.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        out
     }
 }
 

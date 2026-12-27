@@ -1,8 +1,6 @@
 services:
   moviebox-addon:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/boss17536/moviebox-stremio-addon:latest
     container_name: moviebox-stremio-addon
     restart: unless-stopped
     env_file:
@@ -12,16 +10,28 @@ services:
       PORT: "7000"
       SQLITE_PATH: "/app/data/moviebox_addon.db"
     ports:
-      # Bind strictly to loopback by default when using Caddy / Nginx / Cloudflare Tunnel
-      - "127.0.0.1:7000:7000"
+      # Loopback-only by default (safe behind Tailscale Funnel, Cloudflare Tunnel, or Caddy).
+      # Override with ADDON_BIND=0.0.0.0:7000 in .env if you want direct LAN access.
+      - "${ADDON_BIND:-127.0.0.1:7000}:7000"
     volumes:
-      - addon_data:/app/data
+      - ./data:/app/data
     read_only: true
     tmpfs:
       - /tmp
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m
+
+  # Optional auto-updater: pulls new GHCR images automatically every 6 hours.
+  # Enable with: docker compose --profile autoupdate up -d
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: moviebox-watchtower
+    profiles: ["autoupdate"]
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: --cleanup --interval 21600 moviebox-stremio-addon
 
   # Optional auto-HTTPS reverse proxy: docker compose --profile https up -d
   caddy:
@@ -42,6 +52,5 @@ services:
       - caddy_config:/config
 
 volumes:
-  addon_data:
   caddy_data:
   caddy_config:

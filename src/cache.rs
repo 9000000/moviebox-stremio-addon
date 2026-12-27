@@ -115,6 +115,7 @@ pub struct RegisteredTarget {
 
 const STREAM_RAM_BYPASS_TTL_SECS: u64 = 15 * 60;
 pub const STREAM_STALE_GRACE_SECS: u64 = 3600;
+pub const DIRECT_LINK_STALE_GRACE_SECS: u64 = 300;
 const EPHEMERAL_TARGETS_MAX: usize = 16_384;
 
 #[derive(Debug, Clone)]
