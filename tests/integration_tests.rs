@@ -2128,3 +2128,81 @@ async fn test_remote_config_auto_heal_and_ssrf_filter() {
     drop(state);
     let _ = std::fs::remove_file(db_path);
 }
+
+#[tokio::test]
+async fn test_vidora_fail_closed_on_429_worker_quota() {
+    use moviebox_stremio_addon::cache::CachedImdbMeta;
+    use moviebox_stremio_addon::providers::vidora::VidoraClient;
+    use std::collections::HashMap;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let app = Router::new()
+        .route(
+            "/mbox",
+            get({
+                let b = base.clone();
+                move || {
+                    let b = b.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "server": "Prism",
+                            "tracks": [{
+                                "url": format!("{b}/dead_429.m3u8"),
+                                "kind": "hls",
+                                "quality": "1080p",
+                                "lang": "en"
+                            }]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/dead_429.m3u8",
+            get(|| async { (StatusCode::TOO_MANY_REQUESTS, "error code: 1027") }),
+        )
+        .route(
+            "/content/movie/27205",
+            get(|| async { (StatusCode::NOT_FOUND, "") }),
+        )
+        .route(
+            "/subs",
+            get(|| async { Json(serde_json::json!({ "subtitles": [] })) }),
+        );
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let db_path = test_db_path("vidora_429");
+    let cache = Arc::new(CacheStore::open(&db_path).unwrap());
+    let vd = VidoraClient::new(
+        HostPool::build_api_client(),
+        base.clone(),
+        base.clone(),
+        base.clone(),
+        base,
+        None,
+        cache,
+        true,
+    );
+    let meta = CachedImdbMeta {
+        imdb_id: "tt1375666".to_string(),
+        media_type: "movie".to_string(),
+        title: "Inception".to_string(),
+        year: Some(2010),
+        tmdb_id: Some(27205),
+        anilist_id: None,
+        episode_titles: HashMap::new(),
+        updated_at: now_unix_secs(),
+    };
+    let err = vd.fetch_streams_and_subs(&meta, None, None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("429"),
+        "expected fail-closed HTTP 429 error so breaker trips, got: {err}"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_file(db_path);
+}

@@ -177,6 +177,7 @@ impl VidoraClient {
             .unwrap_or_else(|| "Prism".to_string());
 
         let mut out = Vec::new();
+        let mut last_err: Option<anyhow::Error> = None;
         for track in payload.tracks {
             let Some(playlist) = track.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else {
                 continue;
@@ -207,9 +208,21 @@ impl VidoraClient {
                     }
                 }
             };
-            if is_hls && self.is_placeholder_playlist(&playlist).await {
-                debug!("Vidora Prism discarded stand-in or <1KB HLS track: {playlist}");
-                continue;
+            if is_hls {
+                match self.verify_hls_playable(&playlist).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        debug!("Vidora Prism discarded stand-in/non-M3U8/<1KB HLS track: {playlist}");
+                        continue;
+                    }
+                    Err(e) => {
+                        debug!("Vidora Prism preflight rejected dead HLS track: {e}");
+                        if last_err.is_none() {
+                            last_err = Some(e);
+                        }
+                        continue;
+                    }
+                }
             }
             // Only hls.lol lane hosts require the Vidora site Referer; direct CDN MP4s reject foreign Referer with 429.
             let referer = if is_hls_lol_host(&playlist) {
@@ -243,6 +256,11 @@ impl VidoraClient {
                 known_size: None,
             });
         }
+        if out.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
         Ok(out)
     }
 
@@ -272,9 +290,16 @@ impl VidoraClient {
         {
             return Ok(Vec::new());
         }
-        if self.is_placeholder_playlist(&playlist).await {
-            debug!("Vidora Aphrodite served stand-in placeholder for tmdb={tmdb_id}");
-            return Ok(Vec::new());
+        match self.verify_hls_playable(&playlist).await {
+            Ok(true) => {}
+            Ok(false) => {
+                debug!("Vidora Aphrodite served stand-in placeholder for tmdb={tmdb_id}");
+                return Ok(Vec::new());
+            }
+            Err(e) => {
+                debug!("Vidora Aphrodite preflight rejected dead HLS for tmdb={tmdb_id}: {e}");
+                return Err(e);
+            }
         }
         // Aphrodite CDN expects its own origin as Referer.
         let ref_origin = Url::parse(&playlist)
@@ -308,32 +333,30 @@ impl VidoraClient {
         }])
     }
 
-    async fn is_placeholder_playlist(&self, master_url: &str) -> bool {
-        let Ok(master) = self.fetch_playlist_text(master_url).await else {
-            return false;
-        };
+    /// Fail-closed HLS preflight check: rejects non-200 HTTP responses (e.g. Cloudflare 429 / 1027),
+    /// timeouts, transport errors, non-M3U8 bodies, stand-in/placeholder markers, and <1KB media playlists.
+    async fn verify_hls_playable(&self, master_url: &str) -> Result<bool> {
+        let master = self.fetch_playlist_text(master_url).await?;
         if !master.trim_start().starts_with("#EXTM3U") || contains_placeholder_marker(&master) {
-            return true;
+            return Ok(false);
         }
         // Adaptive master playlist: inspect first variant media playlist for size/duration/markers.
         if master.contains("#EXT-X-STREAM-INF") {
             let Some(variant_ref) = first_hls_variant(&master) else {
-                return true;
+                return Ok(false);
             };
             let variant_url = Url::parse(master_url)
                 .and_then(|b| b.join(&variant_ref))
                 .map(|u| u.to_string())
                 .unwrap_or(variant_ref);
             if contains_placeholder_marker(&variant_url) {
-                return true;
+                return Ok(false);
             }
-            let Ok(media) = self.fetch_playlist_text(&variant_url).await else {
-                return false;
-            };
-            return is_suspicious_m3u8(&media);
+            let media = self.fetch_playlist_text(&variant_url).await?;
+            return Ok(!is_suspicious_m3u8(&media));
         }
         // Direct media playlist: enforce <1KB, marker, and stand-in duration checks directly.
-        is_suspicious_m3u8(&master)
+        Ok(!is_suspicious_m3u8(&master))
     }
 
     async fn fetch_playlist_text(&self, url: &str) -> Result<String> {

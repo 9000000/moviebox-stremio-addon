@@ -272,6 +272,7 @@ impl FourKhdHubClient {
     ) -> Result<ResolvedStream> {
         let mut current = mirror_url.to_string();
         let mut verified_size: Option<u64> = None;
+        let mut needs_referer = true;
 
         for _ in 0..4 {
             if let Some(norm) = normalize_mirror_url(&current) {
@@ -296,12 +297,13 @@ impl FourKhdHubClient {
                     .ok_or_else(|| anyhow!("HubCloud resolver download link missing"))?;
                 let resolver_body = self.fetch_mirror_page(&resolver_url).await?;
                 let direct_links = extract_hubcloud_cdn_links(&resolver_body);
-                let (best, probed_size) = self
+                let (best, probed_size, open_no_referer) = self
                     .pick_verified_media_link(&direct_links, &resolver_url)
                     .await
                     .ok_or_else(|| anyhow!("HubCloud resolver yielded no playable media CDN link"))?;
                 current = best;
                 verified_size = probed_size;
+                needs_referer = !open_no_referer;
                 break;
             } else {
                 break;
@@ -328,7 +330,7 @@ impl FourKhdHubClient {
             height: meta.height,
             file_size: verified_size.or(meta.size_bytes),
             filename: Some(title.to_string()),
-            referer: Some(self.primary_host()),
+            referer: if needs_referer { Some(self.primary_host()) } else { None },
             origin: None,
             user_agent: Some(DESKTOP_CHROME_UA.to_string()),
             cookie: None,
@@ -356,13 +358,13 @@ impl FourKhdHubClient {
             .await?)
     }
 
-    /// Concurrently preflight candidate CDN links with a 4 KiB Range probe, skipping any HTML landing pages or JSON quota errors,
-    /// and returning the highest-ranked valid direct media URL along with exact total byte length if present.
+    /// Concurrently preflight candidate CDN links with a 4 KiB Range probe, skipping any HTML landing pages or JSON quota errors.
+    /// Probes WITHOUT Referer first so open CDNs (eligible for Zero-Egress `DIRECT_LINK_MODE`) are accurately marked header-free.
     async fn pick_verified_media_link(
         &self,
         candidates: &[String],
         referer: &str,
-    ) -> Option<(String, Option<u64>)> {
+    ) -> Option<(String, Option<u64>, bool)> {
         let mut ordered = candidates.to_vec();
         ordered.sort_by(|a, b| {
             let a_media = a.to_ascii_lowercase().contains(".mkv") || a.to_ascii_lowercase().contains(".mp4");
@@ -374,45 +376,55 @@ impl FourKhdHubClient {
             if !validate_playback_url(&url) {
                 return None;
             }
-            let resp = self
-                .client
-                .get(&url)
-                .header("User-Agent", DESKTOP_CHROME_UA)
-                .header("Referer", referer)
-                .header("Range", "bytes=0-4095")
-                .timeout(std::time::Duration::from_secs(8))
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
+            for attempt_referer in [None, Some(referer)] {
+                let mut req = self
+                    .client
+                    .get(&url)
+                    .header("User-Agent", DESKTOP_CHROME_UA)
+                    .header("Range", "bytes=0-4095")
+                    .timeout(std::time::Duration::from_secs(8));
+                if let Some(ref_val) = attempt_referer {
+                    req = req.header("Referer", ref_val);
+                }
+                let Ok(resp) = req.send().await else { continue };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                let final_url = resp.url().to_string();
+                if !validate_playback_url(&final_url) {
+                    continue;
+                }
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ct.contains("text/html") || ct.contains("text/plain") || ct.contains("application/json") {
+                    continue;
+                }
+                let known_size = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|cr| cr.rsplit('/').next())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&sz| sz > 0);
+                let Ok(sample) = resp.bytes().await else { continue };
+                let trimmed = sample.iter().copied().find(|b| !b.is_ascii_whitespace());
+                if sample.is_empty() || matches!(trimmed, Some(b'<') | Some(b'{')) {
+                    continue;
+                }
+                let open_no_referer = attempt_referer.is_none();
+                return Some((
+                    rank_cdn_host(&final_url),
+                    std::cmp::Reverse(order_idx),
+                    final_url,
+                    known_size,
+                    open_no_referer,
+                ));
             }
-            let final_url = resp.url().to_string();
-            if !validate_playback_url(&final_url) {
-                return None;
-            }
-            let ct = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if ct.contains("text/html") || ct.contains("text/plain") || ct.contains("application/json") {
-                return None;
-            }
-            let known_size = resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|cr| cr.rsplit('/').next())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .filter(|&sz| sz > 0);
-            let sample = resp.bytes().await.ok()?;
-            let trimmed = sample.iter().copied().skip_while(|b| b.is_ascii_whitespace()).take(1).next();
-            if sample.is_empty() || matches!(trimmed, Some(b'<') | Some(b'{')) {
-                return None;
-            }
-            Some((rank_cdn_host(&final_url), std::cmp::Reverse(order_idx), final_url, known_size))
+            None
         });
 
         let mut valid: Vec<_> = futures_util::future::join_all(futs)
@@ -421,7 +433,7 @@ impl FourKhdHubClient {
             .flatten()
             .collect();
         valid.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        valid.into_iter().next().map(|(_, _, u, sz)| (u, sz))
+        valid.into_iter().next().map(|(_, _, u, sz, open)| (u, sz, open))
     }
 }
 
