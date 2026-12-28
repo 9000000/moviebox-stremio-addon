@@ -82,7 +82,7 @@ Set `-e DIRECT_LINK_MODE=true` for zero-egress cloud/VPS deployments. Print your
 
 ### Built-In Cloudflare Quick Tunnel (Default — Works on Stremio & Nuvio Everywhere)
 
-All three one-click installers automatically download and start `cloudflared` to create a free, zero-account **`https://xxxx.trycloudflare.com/<YOUR_SECRET_KEY>/manifest.json`** URL. Because it uses real **HTTPS**, it works immediately in **Stremio** (Web, Desktop, Android, Android TV, LG webOS, iOS) and **Nuvio** on any device—both on your home Wi-Fi and away from home.
+All four one-click installers automatically download and start `cloudflared` to create a free, zero-account **`https://xxxx.trycloudflare.com/<YOUR_SECRET_KEY>/manifest.json`** URL. Because it uses real **HTTPS**, it works immediately in **Stremio** (Web, Desktop, Android, Android TV, LG webOS, iOS) and **Nuvio** on any device—both on your home Wi-Fi and away from home.
 
 - **Note on restarts**: Free Cloudflare Quick Tunnels generate a new random `trycloudflare.com` URL whenever the host device restarts. Re-run the installer (or check `tunnel.log`) to get the new URL, or use **Tailscale Funnel** below for a permanent URL that never changes.
 - **Home Wi-Fi / LAN (`http://<LAN-IP>:7000`)**: The server also binds to `0.0.0.0:7000` by default, which works directly in **Nuvio** and other native HTTP clients on your home Wi-Fi (Stremio requires `https://` for non-`127.0.0.1` hosts).
@@ -129,7 +129,7 @@ See [`.env.example`](.env.example) for all options. Key toggles:
 
 ## Security, Verification & Build from Source
 
-See [`SECURITY.md`](SECURITY.md) for the full security model. Every release binary is compiled transparently by GitHub Actions with **SHA-256 checksum verification** built into all three installers and **GitHub Build Provenance Attestations**.
+See [`SECURITY.md`](SECURITY.md) for the full security model. Every release binary is compiled transparently by GitHub Actions with **SHA-256 checksum verification** built into all four installers and **GitHub Build Provenance Attestations**.
 
 ### Safer / Local-Only Install (No Public Tunnel, Localhost Only)
 If you only want to test locally on the same PC without opening a Cloudflare tunnel or LAN port:
@@ -163,7 +163,8 @@ cargo run --release
 
 - **Windows (PowerShell):**
   ```powershell
-  Get-Process moviebox-stremio-addon, cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process moviebox-stremio-addon -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" | Where-Object { $_.CommandLine -like '*127.0.0.1:7000*' -or $_.ExecutablePath -like "$env:LOCALAPPDATA\moviebox-stremio-addon*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\MovieBox Stremio Addon.lnk" -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force "$env:LOCALAPPDATA\moviebox-stremio-addon"
   ```
@@ -185,7 +186,7 @@ cargo run --release
 - **Android (Termux):**
   ```bash
   mbstop 2>/dev/null || pkill -f "moviebox-stremio-addon" 2>/dev/null || true
-  rm -f "$HOME/.termux/boot/start-moviebox-addon.sh"
+  rm -f "$HOME/.termux/boot/moviebox-stremio-addon.sh"
   rm -rf "$HOME/moviebox-stremio-addon"
   ```
 
