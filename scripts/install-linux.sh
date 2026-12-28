@@ -11,7 +11,19 @@ ENABLE_TUNNEL="1"
 if [ "${DISABLE_TUNNEL:-0}" = "1" ]; then
   ENABLE_TUNNEL="0"
 fi
-ASSET="moviebox-stremio-addon-linux-x86_64-musl.tar.gz"
+HOST_ARCH="$(uname -m)"
+case "${HOST_ARCH}" in
+  x86_64|amd64)
+    ASSET="moviebox-stremio-addon-linux-x86_64-musl.tar.gz"
+    ;;
+  aarch64|arm64)
+    ASSET="moviebox-stremio-addon-linux-aarch64-musl.tar.gz"
+    ;;
+  *)
+    echo "[!] Unsupported Linux architecture: ${HOST_ARCH} (supported: x86_64, aarch64/arm64)" >&2
+    exit 1
+    ;;
+esac
 DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
 SERVICE_NAME="moviebox-stremio-addon.service"
 TUNNEL_SERVICE_NAME="moviebox-stremio-tunnel.service"
@@ -67,7 +79,7 @@ fi
 pkill -f "${INSTALL_DIR}/moviebox-stremio-addon" 2>/dev/null || true
 pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:7000" 2>/dev/null || true
 
-echo "[*] Downloading latest Linux x86_64 musl release from ${DOWNLOAD_URL}..."
+echo "[*] Downloading latest Linux (${HOST_ARCH}) musl release from ${DOWNLOAD_URL}..."
 curl -fSL --retry 3 --retry-delay 2 "${DOWNLOAD_URL}" -o "${ASSET}"
 curl -fSL --retry 3 --retry-delay 2 "https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt" -o "SHA256SUMS.txt"
 

@@ -33,7 +33,7 @@ use crate::providers::miruro::MiruroClient;
 use crate::providers::moviebox::MovieBoxClient;
 use crate::providers::ollyembed::OllyEmbedClient;
 use crate::providers::ranking::{
-    filter_preferred_hindi_streams, format_stremio_stream_for_content, is_english_subtitle,
+    filter_preferred_hindi_streams, format_stremio_stream_with_meta, is_english_subtitle,
     is_fast_english_1080p_hit, is_soft_grace_hit, rank_streams_with_cap,
     sort_subtitles_english_first, StremioStream, StremioSubtitle,
 };
@@ -262,6 +262,9 @@ impl ProviderHub {
         base_url: &str,
     ) -> Result<(Vec<StremioStream>, bool, Option<String>)> {
         let (bundle, cache_hit) = self.resolve_bundle_swr(content).await?;
+        let meta = self.cache.get_imdb_meta(&content.imdb_id, 30 * 24 * 3600);
+        let meta_title = meta.as_ref().map(|m| m.title.as_str());
+        let meta_year = meta.as_ref().and_then(|m| m.year);
         let ranked = filter_preferred_hindi_streams(
             rank_streams_with_cap(
                 bundle.streams,
@@ -280,7 +283,7 @@ impl ProviderHub {
                 if !is_direct_link_safe(&stream, self.config.allow_insecure_test_upstream) {
                     continue;
                 }
-                out.push(format_stremio_stream_for_content(
+                out.push(format_stremio_stream_with_meta(
                     &stream,
                     stream.url.clone(),
                     cache_hit,
@@ -288,13 +291,15 @@ impl ProviderHub {
                     &content.imdb_id,
                     content.season,
                     content.episode,
+                    meta_title,
+                    meta_year,
                 ));
             } else {
                 let (target_id, play_url) = self.register_and_sign_stream(&stream, content, base_url);
                 if top_target_id.is_none() && !stream.is_dash {
                     top_target_id = Some(target_id);
                 }
-                out.push(format_stremio_stream_for_content(
+                out.push(format_stremio_stream_with_meta(
                     &stream,
                     play_url,
                     cache_hit,
@@ -302,6 +307,8 @@ impl ProviderHub {
                     &content.imdb_id,
                     content.season,
                     content.episode,
+                    meta_title,
+                    meta_year,
                 ));
             }
         }

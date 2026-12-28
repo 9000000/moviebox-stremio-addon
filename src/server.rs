@@ -66,6 +66,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/{secret}/manifest.json", get(get_manifest))
         .route("/{secret}/stream/{media_type}/{id}", get(get_streams))
+        .route(
+            "/{secret}/stream/{media_type}/{id}/{extra}",
+            get(get_streams_with_extra),
+        )
         .route("/{secret}/subtitles/{media_type}/{id}", get(get_subtitles))
         .route(
             "/{secret}/subtitles/{media_type}/{id}/{extra}",
@@ -163,10 +167,28 @@ async fn get_streams(
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     verify_secret_path(&secret, &state)?;
-    let Ok(content) = StremioContentId::parse(&media_type, &raw_id) else {
+    resolve_streams_inner(&state, &media_type, &raw_id, &headers).await
+}
+
+async fn get_streams_with_extra(
+    State(state): State<Arc<AppState>>,
+    Path((secret, media_type, raw_id, _extra)): Path<(String, String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    verify_secret_path(&secret, &state)?;
+    resolve_streams_inner(&state, &media_type, &raw_id, &headers).await
+}
+
+async fn resolve_streams_inner(
+    state: &AppState,
+    media_type: &str,
+    raw_id: &str,
+    headers: &HeaderMap,
+) -> Result<Response, StatusCode> {
+    let Ok(content) = StremioContentId::parse(media_type, raw_id) else {
         return Ok(Json(StreamsResponse { streams: vec![] }).into_response());
     };
-    let base_url = infer_public_base(&headers, state.config.public_base_url.as_deref());
+    let base_url = infer_public_base(headers, state.config.public_base_url.as_deref());
     match state.hub.resolve_streams_with_top_target(&content, &base_url).await {
         Ok((streams, _cache_hit, top_target_id)) => {
             if state.config.prewarm_top_stream && !state.config.direct_link_mode {

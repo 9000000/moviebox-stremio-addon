@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
   id-token: write
   attestations: write
 
@@ -31,23 +32,41 @@ jobs:
   build-binaries:
     name: Build Binary (${{ matrix.asset_label }})
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
             asset_label: linux-x86_64-musl
             archive: tar.gz
             method: zigbuild
-          - target: x86_64-pc-windows-gnu
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            asset_label: linux-aarch64-musl
+            archive: tar.gz
+            method: zigbuild
+          - os: ubuntu-latest
+            target: x86_64-pc-windows-gnu
             asset_label: windows-x86_64
             archive: exe
             method: mingw
-          - target: aarch64-linux-android
+          - os: ubuntu-latest
+            target: aarch64-linux-android
             asset_label: android-aarch64
             archive: tar.gz
             method: android-ndk
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_label: macos-arm64
+            archive: tar.gz
+            method: darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_label: macos-x86_64
+            archive: tar.gz
+            method: darwin
     steps:
       - uses: actions/checkout@v4
 
@@ -99,6 +118,10 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android24-clang"
           cargo build --release --target ${{ matrix.target }} --bin ${{ env.BINARY_NAME }}
 
+      - name: Build macOS binary
+        if: matrix.method == 'darwin'
+        run: cargo build --release --target ${{ matrix.target }} --bin ${{ env.BINARY_NAME }}
+
       - name: Package release asset
         run: |
           mkdir -p dist
@@ -147,7 +170,81 @@ jobs:
           generate_release_notes: true
           body: |
             ### Quick Install (Recommended — Includes Automatic HTTPS Tunnel for Phones & TVs)
-            You do **not** need to download the binaries below manually. Just paste the one-line installer from the [Quick Start Guide](https://github.com/Boss17536/moviebox-stremio-addon#quick-start-one-command) for Windows, Linux, or Android (Termux).
+            You do **not** need to download the binaries below manually. Just paste the one-line installer from the [Quick Start Guide](https://github.com/Boss17536/moviebox-stremio-addon#quick-start-one-command) for Windows, macOS, Linux (`x86_64` & `ARM64`), or Android (Termux).
 
+            - **Docker (GHCR — `linux/amd64` & `linux/arm64`)**: `docker pull ghcr.io/boss17536/moviebox-stremio-addon:latest`
             - **Windows `.exe` direct run**: Double-clicking `moviebox-stremio-addon-windows-x86_64.exe` automatically creates a `.env` file and displays your local PC Stremio/Nuvio URL in the console window.
           files: dist/*
+
+  publish-docker:
+    name: Publish Multi-Arch Docker Image (GHCR)
+    needs: [build-binaries]
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download prebuilt static Linux musl binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-linux-*
+          merge-multiple: true
+
+      - name: Prepare multi-arch Docker context (zero QEMU Rust compilation)
+        run: |
+          mkdir -p docker-ctx/amd64 docker-ctx/arm64
+          tar -xzf "dist/${BINARY_NAME}-linux-x86_64-musl.tar.gz" -C docker-ctx/amd64
+          tar -xzf "dist/${BINARY_NAME}-linux-aarch64-musl.tar.gz" -C docker-ctx/arm64
+          chmod +x "docker-ctx/amd64/${BINARY_NAME}" "docker-ctx/arm64/${BINARY_NAME}"
+          cat > docker-ctx/Dockerfile <<'EOF'
+          FROM alpine:3.21
+          ARG TARGETARCH
+          RUN apk add --no-cache ca-certificates curl \
+              && addgroup -S -g 10001 addon \
+              && adduser -S -u 10001 -G addon -h /app addon
+          WORKDIR /app
+          COPY ${TARGETARCH}/moviebox-stremio-addon /usr/local/bin/moviebox-stremio-addon
+          RUN mkdir -p /app/data && chown -R addon:addon /app
+          USER addon
+          ENV BIND_ADDR=0.0.0.0
+          ENV PORT=7000
+          ENV SQLITE_PATH=/app/data/moviebox_addon.db
+          ENV RUST_LOG=info
+          EXPOSE 7000
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+              CMD curl -fsS "http://127.0.0.1:${PORT}/${SECRET_KEY}/health" > /dev/null || exit 1
+          ENTRYPOINT ["/usr/local/bin/moviebox-stremio-addon"]
+          EOF
+
+      - name: Set up QEMU (for alpine arm64 apk layer)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: docker-ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

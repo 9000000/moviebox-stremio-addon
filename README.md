@@ -5,7 +5,7 @@
 [![Build & Release](https://github.com/Boss17536/moviebox-stremio-addon/actions/workflows/release.yml/badge.svg)](https://github.com/Boss17536/moviebox-stremio-addon/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-An ultra-fast, self-hostable **Rust** addon for **Stremio & Nuvio** built with `axum` and `tokio`. Paste **one command** on Windows, Linux, or Android (Termux) to get a sub-second local server with a built-in **HTTPS tunnel**—your own residential IP, zero accounts, and zero hosting fees.
+An ultra-fast, self-hostable **Rust** addon for **Stremio & Nuvio** built with `axum` and `tokio`. Paste **one command** on Windows, macOS, Linux (`x86_64` & `ARM64`), or Android (Termux)—or pull the multi-arch Docker image—to get a sub-second local server with a built-in **HTTPS tunnel**: your own residential IP, zero accounts, and zero hosting fees.
 
 ## Demo (Real-Time Playback Speed)
 
@@ -36,15 +36,23 @@ Downloads the latest prebuilt `.exe` and `cloudflared`, generates a random 64-ch
 - Re-run the same command anytime to update without changing your `SECRET_KEY` (set `$env:DISABLE_TUNNEL='1'` to skip the tunnel).
 - *Note*: Binaries are compiled transparently by GitHub Actions with verifiable [`SHA256SUMS.txt`](https://github.com/Boss17536/moviebox-stremio-addon/releases/latest).
 
-### 2. Linux (Bash + Optional `systemd` User Service)
+### 2. macOS (Apple Silicon `arm64` & Intel `x86_64`)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-macos.sh | bash
+```
+
+Auto-detects Apple Silicon or Intel, downloads the prebuilt binary and `cloudflared` (verifying SHA-256 and clearing Gatekeeper quarantine), optionally installs `launchd` LaunchAgents to auto-start on login, and prints your universal **`https://...trycloudflare.com`** URL.
+
+### 3. Linux (`x86_64` & `ARM64` — Oracle Free Tier / Raspberry Pi + Optional `systemd`)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/main/scripts/install-linux.sh | bash
 ```
 
-Downloads the static `x86_64-unknown-linux-musl` binary plus `cloudflared`, generates `.env`, optionally sets up `systemd --user` services, and prints your universal **`https://...trycloudflare.com`** Stremio & Nuvio URL (set `DISABLE_TUNNEL=1` to skip the tunnel).
+Auto-detects `x86_64` or `aarch64`/`arm64`, downloads the static musl binary plus `cloudflared`, generates `.env`, optionally sets up `systemd --user` services, and prints your universal **`https://...trycloudflare.com`** Stremio & Nuvio URL (set `DISABLE_TUNNEL=1` to skip the tunnel).
 
-### 3. Android (Termux)
+### 4. Android (Termux)
 
 Install [Termux from F-Droid](https://f-droid.org/packages/com.termux/) (not the outdated Play Store build), then run:
 
@@ -54,6 +62,19 @@ curl -fsSL https://raw.githubusercontent.com/Boss17536/moviebox-stremio-addon/ma
 
 Acquires a wake lock, installs `cloudflared`, downloads the `aarch64-linux-android` binary, generates `.env`, sets up **Termux:Boot** auto-start + background watchdog, and prints your universal **`https://...trycloudflare.com`** URL.
 - **Video guide:** [Watch the Phone / Android installation walkthrough (`assets/install-android.mp4`)](assets/install-android.mp4)
+
+### 5. Docker (Multi-Arch `linux/amd64` & `linux/arm64` via GHCR)
+
+```bash
+docker run -d --name moviebox-addon --restart unless-stopped \
+  -p 7000:7000 \
+  -e SECRET_KEY="$(openssl rand -hex 32)" \
+  -e DIRECT_LINK_MODE=false \
+  -v moviebox_data:/app/data \
+  ghcr.io/boss17536/moviebox-stremio-addon:latest
+```
+
+Set `-e DIRECT_LINK_MODE=true` for zero-egress cloud/VPS deployments. Print your manifest URL with `docker logs moviebox-addon`.
 
 ---
 
@@ -135,6 +156,38 @@ git clone https://github.com/Boss17536/moviebox-stremio-addon.git
 cd moviebox-stremio-addon
 cargo run --release
 ```
+
+---
+
+## Uninstall
+
+- **Windows (PowerShell):**
+  ```powershell
+  Get-Process moviebox-stremio-addon, cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force
+  Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\MovieBox Stremio Addon.lnk" -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force "$env:LOCALAPPDATA\moviebox-stremio-addon"
+  ```
+- **macOS:**
+  ```bash
+  launchctl unload "$HOME/Library/LaunchAgents/com.moviebox.stremio-addon.plist" "$HOME/Library/LaunchAgents/com.moviebox.stremio-tunnel.plist" 2>/dev/null || true
+  rm -f "$HOME/Library/LaunchAgents/com.moviebox.stremio-addon.plist" "$HOME/Library/LaunchAgents/com.moviebox.stremio-tunnel.plist"
+  pkill -f "moviebox-stremio-addon" 2>/dev/null || true
+  rm -rf "$HOME/Library/Application Support/moviebox-stremio-addon"
+  ```
+- **Linux:**
+  ```bash
+  systemctl --user disable --now moviebox-stremio-addon.service moviebox-stremio-tunnel.service 2>/dev/null || true
+  rm -f "$HOME/.config/systemd/user/moviebox-stremio-addon.service" "$HOME/.config/systemd/user/moviebox-stremio-tunnel.service"
+  systemctl --user daemon-reload 2>/dev/null || true
+  pkill -f "moviebox-stremio-addon" 2>/dev/null || true
+  rm -rf "$HOME/.local/share/moviebox-stremio-addon"
+  ```
+- **Android (Termux):**
+  ```bash
+  mbstop 2>/dev/null || pkill -f "moviebox-stremio-addon" 2>/dev/null || true
+  rm -f "$HOME/.termux/boot/start-moviebox-addon.sh"
+  rm -rf "$HOME/moviebox-stremio-addon"
+  ```
 
 ---
 

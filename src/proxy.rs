@@ -1718,15 +1718,38 @@ pub fn infer_public_base(headers: &HeaderMap, configured_base: Option<&str>) -> 
     if let Some(b) = configured_base.filter(|s| !s.is_empty()) {
         return b.trim_end_matches('/').to_string();
     }
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http");
     let host = headers
         .get("x-forwarded-host")
         .or_else(|| headers.get(header::HOST))
         .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("127.0.0.1:7000");
+
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let cf_https = headers
+        .get("cf-visitor")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.contains("\"https\""))
+        .unwrap_or(false);
+
+    let known_https_host = host.ends_with(".trycloudflare.com")
+        || host.ends_with(".ts.net")
+        || host.ends_with(".onrender.com")
+        || host.ends_with(".hf.space");
+
+    let proto = match forwarded_proto {
+        Some(p) => p,
+        None if cf_https || known_https_host => "https",
+        None => "http",
+    };
     format!("{proto}://{host}")
 }
 

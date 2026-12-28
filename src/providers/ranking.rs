@@ -274,7 +274,7 @@ pub fn format_stremio_stream(
     proxy_play_url: String,
     cache_hit: bool,
 ) -> StremioStream {
-    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, None)
+    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, None, None)
 }
 
 pub fn format_stremio_stream_for_content(
@@ -286,8 +286,173 @@ pub fn format_stremio_stream_for_content(
     season: Option<u32>,
     episode: Option<u32>,
 ) -> StremioStream {
+    format_stremio_stream_with_meta(
+        stream,
+        proxy_play_url,
+        cache_hit,
+        media_type,
+        imdb_id,
+        season,
+        episode,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_stremio_stream_with_meta(
+    stream: &ResolvedStream,
+    proxy_play_url: String,
+    cache_hit: bool,
+    media_type: &str,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    title: Option<&str>,
+    year: Option<u16>,
+) -> StremioStream {
     let binge = build_binge_group(media_type, imdb_id, season, episode);
-    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, Some(binge))
+    let release_filename = synthesize_release_filename(
+        stream,
+        media_type,
+        season,
+        episode,
+        title,
+        year,
+    );
+    format_stremio_stream_inner(stream, proxy_play_url, cache_hit, Some(binge), release_filename)
+}
+
+/// Build a PTT/AIOStreams-compatible release filename for `behaviorHints.filename`.
+/// Keeps `stream.filename` when it already carries title/year (movies) or SxxExx (series),
+/// and otherwise synthesizes a clean dot-separated name so AIOStreams Title/Year/Episode
+/// matching does not filter out direct HTTP/HLS streams.
+pub fn synthesize_release_filename(
+    stream: &ResolvedStream,
+    media_type: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    title: Option<&str>,
+    year: Option<u16>,
+) -> Option<String> {
+    let is_series = media_type.eq_ignore_ascii_case("series") || (season.is_some() && episode.is_some());
+
+    if let Some(existing) = stream.filename.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = existing.to_ascii_lowercase();
+        let has_episode = match (season, episode) {
+            (Some(s), Some(e)) if is_series => {
+                lower.contains(&format!("s{s:02}e{e:02}")) || lower.contains(&format!("{s}x{e:02}"))
+            }
+            _ => true,
+        };
+        let has_year = match year {
+            Some(y) if !is_series => lower.contains(&y.to_string()),
+            _ => true,
+        };
+        let has_title = match title {
+            Some(t) => {
+                let first_word = t
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .find(|w| w.len() >= 3)
+                    .map(|w| w.to_ascii_lowercase());
+                first_word.map(|w| lower.contains(&w)).unwrap_or(true)
+            }
+            None => true,
+        };
+        let has_resolution = lower.contains("2160p")
+            || lower.contains("4k")
+            || lower.contains("1080p")
+            || lower.contains("720p")
+            || lower.contains("480p");
+        if has_episode && has_year && has_title && has_resolution {
+            return Some(existing.to_string());
+        }
+    }
+
+    let raw_title = title.map(str::trim).filter(|s| !s.is_empty())?;
+    let clean_title: String = raw_title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(".");
+    if clean_title.is_empty() {
+        return stream.filename.clone();
+    }
+
+    let mut parts: Vec<String> = vec![clean_title];
+    if let Some(y) = year {
+        parts.push(y.to_string());
+    }
+    if let (Some(s), Some(e)) = (season, episode) {
+        if is_series {
+            parts.push(format!("S{s:02}E{e:02}"));
+        }
+    }
+
+    let res = match stream.height {
+        2160.. => "2160p",
+        1080..=2159 => "1080p",
+        720..=1079 => "720p",
+        h if h > 0 => "480p",
+        _ => "1080p",
+    };
+    parts.push(res.to_string());
+    parts.push("WEB-DL".to_string());
+
+    let vcodec_upper = stream.codec.to_ascii_uppercase();
+    let codec_tok = if vcodec_upper.contains("HEVC") || vcodec_upper.contains("H.265") || vcodec_upper.contains("X265") {
+        "x265"
+    } else if vcodec_upper.contains("AV1") {
+        "AV1"
+    } else {
+        "x264"
+    };
+    parts.push(codec_tok.to_string());
+
+    let acodec_upper = stream.audio_codec.to_ascii_uppercase();
+    let audio_tok = if acodec_upper.contains("EAC3") {
+        "DDP"
+    } else if acodec_upper.contains("AC3") {
+        "DD"
+    } else if acodec_upper.contains("TRUEHD") {
+        "TrueHD"
+    } else if acodec_upper.contains("DTS") {
+        "DTS"
+    } else {
+        "AAC"
+    };
+    parts.push(audio_tok.to_string());
+
+    match classify_audio_tier(stream) {
+        AudioTier::English if stream.is_dual_audio => {
+            parts.push("Dual.Audio".to_string());
+            parts.push("English".to_string());
+        }
+        AudioTier::English => parts.push("English".to_string()),
+        AudioTier::Original | AudioTier::BannedRegional => {
+            let lang_clean: String = stream
+                .audio_language
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(".");
+            if !lang_clean.is_empty() {
+                parts.push(lang_clean);
+            }
+        }
+        AudioTier::Unknown => {}
+    }
+
+    let fmt_upper = stream.format.to_ascii_uppercase();
+    let ext = if fmt_upper == "MKV" {
+        "mkv"
+    } else if stream.is_hls || fmt_upper == "HLS" || fmt_upper == "M3U8" {
+        "m3u8"
+    } else {
+        "mp4"
+    };
+
+    Some(format!("{}.{ext}", parts.join(".")))
 }
 
 fn format_stremio_stream_inner(
@@ -295,6 +460,7 @@ fn format_stremio_stream_inner(
     proxy_play_url: String,
     cache_hit: bool,
     explicit_binge_group: Option<String>,
+    explicit_filename: Option<String>,
 ) -> StremioStream {
     let res_badge = match stream.height {
         2160.. => "4K 2160p",
@@ -395,7 +561,7 @@ fn format_stremio_stream_inner(
         url: proxy_play_url,
         behavior_hints: Some(StremioBehaviorHints {
             binge_group: Some(binge_group),
-            filename: stream.filename.clone(),
+            filename: explicit_filename.or_else(|| stream.filename.clone()),
             video_size: stream.file_size,
             not_web_ready: if is_web_ready { None } else { Some(true) },
         }),

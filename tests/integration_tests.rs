@@ -2534,3 +2534,106 @@ async fn test_swr_single_dramachi_title_fetch_and_direct_mode_prewarm() {
     drop(state);
     let _ = std::fs::remove_file(db_path);
 }
+
+#[test]
+fn aiostreams_synthesizes_ptt_filename_for_movie_and_series() {
+    use moviebox_stremio_addon::providers::ranking::synthesize_release_filename;
+
+    let movie_stream = ResolvedStream {
+        provider: "MovieBox".to_string(),
+        url: "https://cdn.example/video.mp4".to_string(),
+        format: "MP4".to_string(),
+        codec: "H.264".to_string(),
+        audio_codec: "AAC".to_string(),
+        audio_language: "English".to_string(),
+        is_hindi: false,
+        is_dual_audio: false,
+        height: 1080,
+        file_size: Some(1_500_000_000),
+        filename: None,
+        referer: None,
+        origin: None,
+        user_agent: None,
+        cookie: None,
+        resource_id: None,
+        is_dash: false,
+        is_hls: false,
+        cdn_rank: 90,
+        known_size: None,
+    };
+
+    let movie_name = synthesize_release_filename(
+        &movie_stream,
+        "movie",
+        None,
+        None,
+        Some("Inception"),
+        Some(2010),
+    )
+    .expect("should synthesize movie release filename");
+    assert_eq!(movie_name, "Inception.2010.1080p.WEB-DL.x264.AAC.English.mp4");
+
+    let mut series_stream = movie_stream.clone();
+    series_stream.format = "HLS".to_string();
+    series_stream.is_hls = true;
+    series_stream.is_dual_audio = true;
+    series_stream.filename = Some("Breaking Bad S01E01".to_string());
+
+    let series_name = synthesize_release_filename(
+        &series_stream,
+        "series",
+        Some(1),
+        Some(1),
+        Some("Breaking Bad"),
+        Some(2008),
+    )
+    .expect("should replace bare title+episode filename with full PTT filename");
+    assert_eq!(
+        series_name,
+        "Breaking.Bad.2008.S01E01.1080p.WEB-DL.x264.AAC.Dual.Audio.English.m3u8"
+    );
+
+    let mut complete_stream = movie_stream;
+    complete_stream.filename = Some("Inception.2010.2160p.BluRay.x265.mkv".to_string());
+    let preserved = synthesize_release_filename(
+        &complete_stream,
+        "movie",
+        None,
+        None,
+        Some("Inception"),
+        Some(2010),
+    )
+    .expect("should preserve complete scene filename");
+    assert_eq!(preserved, "Inception.2010.2160p.BluRay.x265.mkv");
+}
+
+#[test]
+fn infer_public_base_handles_cloudflare_tunnel_and_multi_proxy_headers() {
+    use axum::http::{header, HeaderMap, HeaderValue};
+    use moviebox_stremio_addon::proxy::infer_public_base;
+
+    let mut cf_headers = HeaderMap::new();
+    cf_headers.insert(
+        header::HOST,
+        HeaderValue::from_static("demo-abc.trycloudflare.com"),
+    );
+    assert_eq!(
+        infer_public_base(&cf_headers, None),
+        "https://demo-abc.trycloudflare.com"
+    );
+
+    let mut multi_proxy = HeaderMap::new();
+    multi_proxy.insert(
+        "x-forwarded-proto",
+        HeaderValue::from_static("https, http"),
+    );
+    multi_proxy.insert(
+        "x-forwarded-host",
+        HeaderValue::from_static("my-addon.example.com, 127.0.0.1:7000"),
+    );
+    assert_eq!(
+        infer_public_base(&multi_proxy, None),
+        "https://my-addon.example.com"
+    );
+}
+
